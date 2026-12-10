@@ -18,12 +18,14 @@ def main():
     n = 5000
     xs = [float((i * 37) % 1000) for i in range(n)]
     ys = [float((i * 53) % 1000) for i in range(n)]
+    iz = [(i * 37) % 1000 for i in range(n)]
     print("n =", n)
     for name, fn, args in (
         ("mean", perf2.mean, (xs,)),
         ("variance", perf2.variance, (xs,)),
         ("median", perf2.median, (xs,)),
         ("p90", lambda a: perf2.percentile(a, 0.9), (xs,)),
+        ("mode", perf2.mode, (iz,)),
         ("prefix", perf2.prefix, (xs,)),
         ("moving", lambda a: perf2.moving(a, 32), (xs,)),
         ("corr", perf2.corr, (xs, ys)),

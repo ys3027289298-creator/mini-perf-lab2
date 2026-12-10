@@ -11,7 +11,11 @@ int main(void) {
     printf("median %.3f (expect 5.5)\n", p2_median(v, 10));
     printf("p50 %.3f (expect 5.5)\n", p2_percentile(v, 10, 0.5));
     int iv[10] = {3, 1, 4, 1, 5, 9, 2, 6, 5, 3};
-    printf("mode %.0f (expect 3 or 5)\n", p2_mode(iv, 10));
+    printf("mode %.0f (expect 1: 1/3/5 各两次，并列取小)\n", p2_mode(iv, 10));
+    int same[7] = {7, 7, 7, 7, 7, 7, 7};
+    printf("mode all-same %.0f (expect 7)\n", p2_mode(same, 7));
+    int neg[8] = {-5, -2, -5, -2, -5, 9, 9, -2};
+    printf("mode neg %.0f (expect -5: -5 与 -2 各三次，并列取小)\n", p2_mode(neg, 8));
     printf("sum %ld (expect 39)\n", p2_sum_int(iv, 10));
     printf("min %ld max %ld\n", p2_min_int(iv, 10), p2_max_int(iv, 10));
     printf("count_eq 3 -> %zu (expect 2)\n", p2_count_eq(iv, 10, 3));

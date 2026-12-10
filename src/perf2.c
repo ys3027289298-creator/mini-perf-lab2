@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdint.h>
 
 static int cmp_d(const void *a, const void *b) {
     double x = *(const double *)a, y = *(const double *)b;
@@ -57,17 +58,133 @@ double p2_percentile(const double *a, size_t n, double q) {
     return r;
 }
 
-/* 众数：两层循环 */
+/* 众数：旧版每个候选都重数一遍，O(n^2)。
+ * 现改为三遍封顶、堆占用封顶为输入字节的 20%（0.8n 字节）：
+ *   1) 值域放得下：min/max 一遍 + 直接计数一遍（4 字节计数器）；
+ *   2) 值域太散但不同值不多：开地址哈希（8 字节槽），表尺寸封顶预算；
+ *   3) 哈希也装不下：按值域分块多遍计数，每遍只数落在当前块内的值。
+ * 并列取较小值：计数一律自低向高扫、严格大于才更新。 */
+static uint32_t p2_mix32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352dU;
+    x ^= x >> 15;
+    x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return x;
+}
+
+struct p2_slot {
+    int key;
+    uint32_t cnt; /* 0 = 空槽 */
+};
+
+/* 哈希计数；不同值多到 maxslots 装不下时返回 0，由调用方换分块计数 */
+static int p2_mode_hash(const int *a, size_t n, size_t maxslots, int *out) {
+    size_t cap = 16;
+    while (cap * 2 <= maxslots && cap < 1024) cap *= 2;
+    struct p2_slot *t = (struct p2_slot *)calloc(cap, sizeof(*t));
+    if (!t) return 0;
+    size_t used = 0;
+    for (size_t i = 0; i < n; i++) {
+        int k = a[i];
+        size_t h = p2_mix32((uint32_t)k) & (cap - 1);
+        while (t[h].cnt && t[h].key != k) h = (h + 1) & (cap - 1);
+        if (t[h].cnt) { t[h].cnt++; continue; }
+        if (used * 10 >= cap * 7) {
+            if (cap * 2 > maxslots) { free(t); return 0; }
+            size_t ncap = cap * 2;
+            struct p2_slot *nt = (struct p2_slot *)calloc(ncap, sizeof(*nt));
+            if (!nt) { free(t); return 0; }
+            for (size_t j = 0; j < cap; j++) {
+                if (!t[j].cnt) continue;
+                size_t g = p2_mix32((uint32_t)t[j].key) & (ncap - 1);
+                while (nt[g].cnt) g = (g + 1) & (ncap - 1);
+                nt[g] = t[j];
+            }
+            free(t);
+            t = nt;
+            cap = ncap;
+            h = p2_mix32((uint32_t)k) & (cap - 1);
+            while (t[h].cnt) h = (h + 1) & (cap - 1);
+        }
+        t[h].key = k;
+        t[h].cnt = 1;
+        used++;
+    }
+    uint32_t bestc = 0;
+    int bestk = 0;
+    for (size_t i = 0; i < cap; i++) {
+        uint32_t c = t[i].cnt;
+        if (!c) continue;
+        if (c > bestc || (c == bestc && t[i].key < bestk)) { bestc = c; bestk = t[i].key; }
+    }
+    free(t);
+    *out = bestk;
+    return 1;
+}
+
+/* 分块计数：每遍只数 [lo, lo+entries) 内的值，堆占用恒为 entries*4 字节 */
+static int p2_mode_chunked(const int *a, size_t n, int mn, int mx, size_t entries) {
+    uint32_t *cnt = (uint32_t *)calloc(entries, sizeof(uint32_t));
+    if (!cnt) return a[0];
+    uint32_t bestc = 0;
+    int64_t bestv = mn;
+    for (int64_t lo = mn; lo <= mx; lo += (int64_t)entries) {
+        memset(cnt, 0, entries * sizeof(uint32_t));
+        for (size_t i = 0; i < n; i++) {
+            uint64_t off = (uint64_t)((int64_t)a[i] - lo);
+            if (off < entries) cnt[off]++;
+        }
+        uint64_t lim = (uint64_t)(mx - lo) + 1;
+        if (lim > entries) lim = entries;
+        for (uint64_t v = 0; v < lim; v++)
+            if (cnt[v] > bestc) { bestc = cnt[v]; bestv = lo + (int64_t)v; }
+    }
+    free(cnt);
+    return (int)bestv;
+}
+
 double p2_mode(const int *a, size_t n) {
     if (n == 0) return 0.0;
-    int best = a[0];
-    size_t bestc = 0;
-    for (size_t i = 0; i < n; i++) {
-        size_t c = 0;
-        for (size_t j = 0; j < n; j++) if (a[j] == a[i]) c++;
-        if (c > bestc) { bestc = c; best = a[i]; }
+    if (n < 256) { /* 小输入：暴力，零堆 */
+        int best = a[0];
+        size_t bestc = 0;
+        for (size_t i = 0; i < n; i++) {
+            size_t c = 0;
+            for (size_t j = 0; j < n; j++) if (a[j] == a[i]) c++;
+            if (c > bestc || (c == bestc && a[i] < best)) { bestc = c; best = a[i]; }
+        }
+        return (double)best;
     }
-    return (double)best;
+    int mn = a[0], mx = a[0];
+    for (size_t i = 1; i < n; i++) {
+        int v = a[i];
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+    }
+    /* 堆预算：输入 4n 字节的 20%，即 0.8n 字节；
+     * 大块再留 64KiB 给分页对齐与分配器元数据，保证 RSS 口径也不超 */
+    size_t budget = n - n / 5;
+    if (budget > 65536) budget -= 65536;
+    uint64_t range = (uint64_t)((int64_t)mx - (int64_t)mn) + 1;
+    if (range <= budget / sizeof(uint32_t)) {
+        uint32_t *cnt = (uint32_t *)calloc((size_t)range, sizeof(uint32_t));
+        if (cnt) {
+            uint32_t base = (uint32_t)mn;
+            for (size_t i = 0; i < n; i++) cnt[(uint32_t)a[i] - base]++;
+            size_t best = 0;
+            for (size_t v = 1; v < (size_t)range; v++)
+                if (cnt[v] > cnt[best]) best = v;
+            free(cnt);
+            return (double)(int)((int64_t)mn + (int64_t)best);
+        }
+    }
+    int r = 0;
+    if (p2_mode_hash(a, n, budget / sizeof(struct p2_slot), &r))
+        return (double)r;
+    size_t entries = budget / sizeof(uint32_t);
+    if (!entries) entries = 1;
+    return (double)p2_mode_chunked(a, n, mn, mx, entries);
 }
 
 long p2_sum_int(const int *a, size_t n) {

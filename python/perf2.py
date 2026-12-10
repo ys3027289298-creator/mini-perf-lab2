@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """ctypes 绑定。"""
+import array
 import ctypes
 import os
 
@@ -57,7 +58,14 @@ def mean(xs): return _LIB.p2_mean(_d(xs), len(xs))
 def variance(xs): return _LIB.p2_variance(_d(xs), len(xs))
 def median(xs): return _LIB.p2_median(_d(xs), len(xs))
 def percentile(xs, q): return _LIB.p2_percentile(_d(xs), len(xs), q)
-def mode(xs): return _LIB.p2_mode(_i(xs), len(xs))
+def mode(xs):
+    # 整批只封送两次：list -> 缓冲区一次，p2_mode 调用一次。
+    # array.array + from_buffer 比 (c_int*n)(*xs) 快约 4 倍。
+    n = len(xs)
+    if n == 0:
+        return _LIB.p2_mode(None, 0)
+    buf = array.array("i", xs)
+    return _LIB.p2_mode((ctypes.c_int * n).from_buffer(buf), n)
 def total(xs): return _LIB.p2_sum_int(_i(xs), len(xs))
 def hist(xs, nbins, lo, hi):
     out = (ctypes.c_int * nbins)()
