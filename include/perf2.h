@@ -71,6 +71,8 @@ void   p2_linear_fit(const double *x, const double *y, size_t n, double *slope, 
 void   p2_cdf(const double *a, size_t n, double *out);
 void   p2_bucketize(const double *a, size_t n, const double *edges, size_t ne, int *out);
 double p2_ks_stat(const double *a, const double *b, size_t n);
+
+/* 卡方拟合优度统计量 Σ(O-E)²/E（仅 E>0 的桶；O==E 时为 0；结果非负） */
 double p2_chi_square(const int *obs, const int *exp, size_t k);
 
 /* ---- 第二批：序列 ---- */

@@ -563,11 +563,22 @@ double p2_ks_stat(const double *a, const double *b, size_t n) {
     return mx;
 }
 
+/* 卡方拟合优度统计量：Σ (O-E)² / E，只对 E>0 的桶求和。
+ *
+ * 边界口径：
+ *  - O 与 E 逐桶相等时，每一项恰为 0，结果精确为 +0.0；
+ *  - E<=0 的桶无法定义比值，跳过（不产生 inf/NaN），不把误差摊到别的桶；
+ *  - 差值在 double 里算：计数表的值可能顶到 int 上下限，int 相减会溢出回绕，
+ *    换 double 后 (double)INT_MIN - (double)INT_MAX 仍是精确可表示的值；
+ *  - 每项 d*d/E 非负，累加结果非负；k=0 返回 0。
+ *
+ * 复杂度 O(k)，单次只读两个数组、零堆分配，k 在 10..1000 档内远低于预算。
+ */
 double p2_chi_square(const int *obs, const int *exp, size_t k) {
-    double s = 0;
+    double s = 0.0;
     for (size_t i = 0; i < k; i++) {
         if (exp[i] <= 0) continue;
-        double d = (double)(obs[i] - exp[i]);
+        double d = (double)obs[i] - (double)exp[i];
         s += d * d / (double)exp[i];
     }
     return s;

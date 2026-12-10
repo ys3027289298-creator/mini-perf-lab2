@@ -9,7 +9,7 @@ endif
 CFLAGS := $(BASE) $(SAN)
 LDFLAGS := $(SAN)
 
-all: build/$(MODE)/libperf2.so build/$(MODE)/test_perf2
+all: build/$(MODE)/libperf2.so build/$(MODE)/test_perf2 build/$(MODE)/test_chi
 
 build/$(MODE):
 	mkdir -p build/$(MODE)
@@ -23,15 +23,28 @@ build/$(MODE)/libperf2.so: build/$(MODE)/perf2.o
 build/$(MODE)/test_perf2: tests/test_perf2.c build/$(MODE)/perf2.o | build/$(MODE)
 	$(CC) $(CFLAGS) $< build/$(MODE)/perf2.o $(LDFLAGS) -lm -o $@
 
+build/$(MODE)/test_chi: tests/test_chi.c build/$(MODE)/perf2.o | build/$(MODE)
+	$(CC) $(CFLAGS) $< build/$(MODE)/perf2.o $(LDFLAGS) -lm -o $@
+
 test: all
 	./build/$(MODE)/test_perf2
+	./build/$(MODE)/test_chi
+
+test-py: all
+	python3 tests/test_chi.py
 
 bench: all
 	python3 bench/bench.py
+	python3 bench/bench_chi.py
+
+bench-chi: all
+	python3 bench/bench_chi.py
+
+verify: test test-py bench-chi
 
 clean:
 	rm -rf build
 
 -include $(wildcard build/*/*.d)
 
-.PHONY: all test bench clean
+.PHONY: all test test-py bench bench-chi verify clean

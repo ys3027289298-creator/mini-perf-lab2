@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """ctypes 绑定。"""
+import array
 import ctypes
 import os
 
@@ -43,6 +44,8 @@ _LIB.p2_moving_avg.restype = None
 _LIB.p2_corr.argtypes = [_D, _SZ and _D, _SZ]
 _LIB.p2_corr.argtypes = [_D, _D, _SZ]
 _LIB.p2_corr.restype = ctypes.c_double
+_LIB.p2_chi_square.argtypes = [_I, _I, _SZ]
+_LIB.p2_chi_square.restype = ctypes.c_double
 
 
 def _d(seq):
@@ -73,3 +76,96 @@ def moving(xs, w):
     return list(out)
 def corr(x, y): return _LIB.p2_corr(_d(x), _d(y), len(x))
 def entropy(xs): return _LIB.p2_entropy(_i(xs), len(xs))
+
+
+# ================= 卡方：整批一次进、一次出 =================
+#
+# ``chi_square(obs, exp)`` 整批只发起一次 FFI 调用：两个计数数组各以指针
+# 进 C、一个 double 结果出 C。list/tuple 用 ``array.array('i')`` 在 C 层
+# 一次性转换（避免 ctypes 逐元素构造）；已是 ``array('i')`` / 连续 int32
+# numpy 数组 / ctypes c_int 数组时零拷贝复用同一块内存。
+#
+# 口径与 C 内核一致：E<=0 的桶跳过，不产生 inf；O==E 时结果为 0；结果非负。
+# ``chi_square_cached`` 额外把最近一次结果按输入内容缓存在 Python 侧一份
+# （单条，输入内容变了就覆盖），给前端/接口重复取数用。
+
+FFI_CALLS = 0
+
+
+def _ffi_chi(obs_ptr, exp_ptr, k):
+    global FFI_CALLS
+    FFI_CALLS += 1
+    return _LIB.p2_chi_square(obs_ptr, exp_ptr, k)
+
+
+def reset_call_counter():
+    global FFI_CALLS
+    FFI_CALLS = 0
+
+
+def _numpy_int32_c(a):
+    """连续 int32 numpy 数组判定（鸭子判断，热路径上不 import numpy）。"""
+    t = type(a)
+    if t.__module__ != "numpy" or t.__name__ != "ndarray":
+        return False
+    try:
+        import numpy as np
+    except ImportError:
+        return False
+    return a.dtype == np.int32 and a.flags.c_contiguous
+
+
+def _int_buffer(xs):
+    """把一批计数整块放进连续 int 缓冲；已是缓冲则原样复用。"""
+    n = len(xs)
+    if isinstance(xs, array.array) and xs.typecode == "i":
+        return xs, n
+    if isinstance(xs, ctypes.Array) and getattr(xs, "_type_", None) is ctypes.c_int:
+        return xs, n
+    if _numpy_int32_c(xs):
+        return xs, n
+    return array.array("i", xs), n
+
+
+def chi_square(obs, exp):
+    """整批卡方统计量 Σ(O-E)²/E；每次调用只过两次封送（进数组、出结果）。"""
+    ob, k = _int_buffer(obs)
+    eb, k2 = _int_buffer(exp)
+    if k != k2:
+        raise ValueError("obs 与 exp 的桶数不一致：%d vs %d" % (k, k2))
+    if k == 0:
+        return 0.0
+    return _ffi_chi((ctypes.c_int * k).from_buffer(ob),
+                    (ctypes.c_int * k).from_buffer(eb), k)
+
+
+_CHI_CACHE_KEY = None
+_CHI_CACHE_VAL = None
+
+
+def chi_square_cached(obs, exp):
+    """同 ``chi_square``，但按输入内容把最近一次结果缓存一份（单条）。"""
+    global _CHI_CACHE_KEY, _CHI_CACHE_VAL
+    ob, k = _int_buffer(obs)
+    eb, k2 = _int_buffer(exp)
+    if k != k2:
+        raise ValueError("obs 与 exp 的桶数不一致：%d vs %d" % (k, k2))
+    key = (k, bytes(ob), bytes(eb))
+    if key == _CHI_CACHE_KEY:
+        return _CHI_CACHE_VAL
+    val = 0.0 if k == 0 else _ffi_chi(
+        (ctypes.c_int * k).from_buffer(ob), (ctypes.c_int * k).from_buffer(eb), k)
+    _CHI_CACHE_KEY = key
+    _CHI_CACHE_VAL = val
+    return val
+
+
+def clear_cache():
+    global _CHI_CACHE_KEY, _CHI_CACHE_VAL
+    _CHI_CACHE_KEY = None
+    _CHI_CACHE_VAL = None
+
+
+def cache_info():
+    """返回缓存是否命中过的当前条目（调试/前端取数用）。"""
+    return {"cached": _CHI_CACHE_KEY is not None, "value": _CHI_CACHE_VAL}
