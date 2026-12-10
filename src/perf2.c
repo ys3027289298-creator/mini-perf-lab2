@@ -275,16 +275,121 @@ double p2_geometric_mean(const double *a, size_t n) {
     return exp(s / (double)n);
 }
 
-double p2_trimmed_mean(const double *a, size_t n, double lo, double hi) {
+/*
+ * 截尾均值：排序后丢掉低端 lo 比例、高端 hi 比例，对中间段求均值。
+ *
+ * 旧实现整份 qsort（O(n log n)），一万个数约 0.5~0.6 ms，超出 140 us 预算；
+ * 且中段用 double 直接累加，含极大值时和会变成 inf，结果比最大值还大；
+ * 偶数 n、lo+hi=0.5 时中段为空，旧实现直接返回 0，也不靠近中位数。
+ *
+ * 这里只需要两个顺序统计量（第 s 小与第 e-1 小），用 introselect 在线性
+ * 期望时间内拿到，随后扫一遍中段求和，平均 O(n)、额外内存仅一份拷贝。
+ * 求和溢出时退回 long double 重算；中段为空（最狠的双侧 50% 截尾、偶数 n）
+ * 时退化为中位数，保证结果仍落在 [min, max] 且靠近中位数。
+ */
+
+/* introselect：快速路径三数取中主元 + 三路分区；分区深度超过 2 log2(n)
+ * （主元持续失效的信号）就对当前段直接 qsort 后取第 k 个——数据绝不被
+ * 破坏，最坏情况也只是退化到 O(n log n)，正常数据全程期望 O(n)。 */
+static double select_kth(double *a, size_t n, size_t k) {
+    size_t lo = 0, hi = n;
+    unsigned depth = 0;
+    unsigned limit = 0;
+    for (size_t z = n; z > 1; z >>= 1) limit++;   /* floor(log2(n)) */
+    while (hi - lo > 1) {
+        double *p = a + lo;
+        size_t m = hi - lo;
+        if (depth++ >= 2u * limit) {
+            qsort(p, m, sizeof(double), cmp_d);   /* 保底：排序当前段后直接取 */
+            return a[k];
+        }
+        double x = p[0], y = p[m / 2], z = p[m - 1];
+        double pivot = x < y ? (y < z ? y : (x < z ? z : x))
+                             : (y > z ? y : (x < z ? x : z));
+        /* Lomuto 三路分区：[0, lt) < pivot, [lt, gt) == pivot, [gt, m) > pivot */
+        size_t lt = 0, gt = 0, i = 0;
+        for (; i < m; i++) {
+            double v = p[i];
+            if (v < pivot) {
+                p[i] = p[gt]; p[gt] = p[lt]; p[lt] = v;
+                lt++; gt++;
+            } else if (v == pivot) {
+                double t = p[gt]; p[gt] = v; p[i] = t;
+                gt++;
+            }
+        }
+        if (k < lo + lt) { hi = lo + lt; }
+        else if (k < lo + gt) { return pivot; }
+        else { lo = lo + gt; }
+    }
+    return a[lo];
+}
+
+/* long double 参考实现：拷贝 + 排序 + long double 全程求和，仅供测试比对。 */
+double p2_trimmed_mean_ref(const double *a, size_t n, double lo, double hi) {
     if (!n) return 0.0;
     double *c = (double *)malloc(n * sizeof(double));
     if (!c) return 0.0;
     memcpy(c, a, n * sizeof(double));
     qsort(c, n, sizeof(double), cmp_d);
-    size_t s = (size_t)(lo * (double)n), e = n - (size_t)(hi * (double)n);
-    if (e <= s) { free(c); return 0.0; }
-    double sum = 0;
-    for (size_t i = s; i < e; i++) sum += c[i];
+    if (lo < 0.0) lo = 0.0;
+    if (hi < 0.0) hi = 0.0;
+    if (lo > 0.5) lo = 0.5;
+    if (hi > 0.5) hi = 0.5;
+    size_t s = (size_t)(lo * (double)n);
+    size_t e = n - (size_t)(hi * (double)n);
+    if (e <= s) {                    /* 中段为空：退化为中位数 */
+        double r = (n % 2) ? c[n / 2] : (c[n / 2 - 1] + c[n / 2]) / 2.0;
+        free(c);
+        return r;
+    }
+    long double sum = 0.0L;
+    for (size_t i = s; i < e; i++) sum += (long double)c[i];
+    free(c);
+    return (double)(sum / (long double)(e - s));
+}
+
+double p2_trimmed_mean(const double *a, size_t n, double lo, double hi) {
+    if (!n) return 0.0;
+    if (lo < 0.0) lo = 0.0;
+    if (hi < 0.0) hi = 0.0;
+    if (lo > 0.5) lo = 0.5;          /* 单侧截掉超过一半没有定义 */
+    if (hi > 0.5) hi = 0.5;
+    /* 截尾比例为 0：与原均值逐位一致 */
+    if (lo == 0.0 && hi == 0.0) return p2_mean(a, n);
+
+    double *c = (double *)malloc(n * sizeof(double));
+    if (!c) return 0.0;
+    memcpy(c, a, n * sizeof(double));
+
+    size_t s = (size_t)(lo * (double)n);
+    size_t e = n - (size_t)(hi * (double)n);
+    if (e <= s) {
+        /* 中段为空（偶数 n 双侧 50% 截尾）：退化为中位数，仍在 [min,max] 内 */
+        double r = select_kth(c, n, n / 2);
+        if (n % 2 == 0) r = (r + select_kth(c, n, n / 2 - 1)) / 2.0;
+        free(c);
+        return r;
+    }
+    (void)select_kth(c, n, s);      /* 第 s 小，c[s..] 就位 */
+    (void)select_kth(c, n, e - 1);  /* 第 e-1 小，此时 c[s..e-1] 即中段 */
+
+    /* Kahan 补偿求和：正负抵消（结果接近 0）时普通 double 累加的末位误差
+     * 会被相对放大，补偿项把丢掉的低位加回来，开销仅每元素一次加减。 */
+    double sum = 0.0, comp = 0.0;
+    for (size_t i = s; i < e; i++) {
+        double yv = c[i] - comp;
+        double t = sum + yv;
+        comp = (t - sum) - yv;
+        sum = t;
+        if (!isfinite(sum)) {              /* 极大值导致 double 溢出：高精度重算 */
+            long double wide = 0.0L;
+            for (size_t j = s; j < e; j++) wide += (long double)c[j];
+            double r = (double)(wide / (long double)(e - s));
+            free(c);
+            return r;
+        }
+    }
     free(c);
     return sum / (double)(e - s);
 }

@@ -32,6 +32,7 @@ double p2_weighted_mean(const double *a, const double *w, size_t n);
 double p2_harmonic_mean(const double *a, size_t n);
 double p2_geometric_mean(const double *a, size_t n);
 double p2_trimmed_mean(const double *a, size_t n, double lo, double hi);
+double p2_trimmed_mean_ref(const double *a, size_t n, double lo, double hi);
 double p2_winsorize(const double *a, size_t n, double q, double *out);
 double p2_median_abs_dev(const double *a, size_t n);
 
