@@ -127,11 +127,20 @@ void p2_histogram(const int *a, size_t n, int *bins, size_t nbins, int lo, int h
     }
 }
 
+/* 前缀和：严格按下标顺序逐项累加。
+ *
+ * 这里刻意写成一条串行依赖链（acc 每一步都依赖上一步舍入后的结果），
+ * 不做分组/并行/结合律重排，也不依赖 -ffast-math：每一步都是一次普通的
+ * IEEE-754 double 加法（x86-64 上即 addsd），舍入序列与 Python 侧
+ * `s += x` / itertools.accumulate 逐位一致。
+ *
+ * 复杂度 O(n)，C 侧不做任何分配，峰值额外内存为 0；输入 8n 字节、
+ * 输出 8n 字节，总工作集恰好两份输入。 */
 void p2_prefix_sum(const double *a, size_t n, double *out) {
+    double acc = 0.0;
     for (size_t i = 0; i < n; i++) {
-        double s = 0;
-        for (size_t j = 0; j <= i; j++) s += a[j];
-        out[i] = s;
+        acc += a[i];
+        out[i] = acc;
     }
 }
 
