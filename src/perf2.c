@@ -98,16 +98,91 @@ long p2_max_int(const int *a, size_t n) {
     return r;
 }
 
-size_t p2_count_eq(const int *a, size_t n, int v) {
+/* ================= 等值计数：整批一次扫描 ================= */
+
+/* 可移植标量内核：C11、零堆分配；(a[i] == v) 为 0/1，写成加法避免分支。 */
+static size_t count_eq_scalar(const int *a, size_t n, int v) {
     size_t c = 0;
-    for (size_t i = 0; i < n; i++) if (a[i] == v) c++;
+    for (size_t i = 0; i < n; i++) c += (size_t)(a[i] == v);
     return c;
+}
+
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+
+/* AVX2 内核：一条 vpcmpeqd 一次比较 8 个 int。命中车道的掩码为 -1，
+ * 故用 acc -= eq（eq ∈ {0,-1}）让命中车道 +1；4 个独立累加器展开 32 个
+ * 元素，打断归约依赖。末尾横向求和 8 个车道，残余不足 8 个走标量。
+ * 每车道累计 <= ceil(n/8)，n <= 1e7 时远小于 INT_MAX，不会溢出。 */
+__attribute__((target("avx2")))
+static size_t count_eq_avx2(const int *a, size_t n, int v) {
+    const __m256i needle = _mm256_set1_epi32(v);
+    __m256i a0 = _mm256_setzero_si256();
+    __m256i a1 = _mm256_setzero_si256();
+    __m256i a2 = _mm256_setzero_si256();
+    __m256i a3 = _mm256_setzero_si256();
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        a0 = _mm256_sub_epi32(a0, _mm256_cmpeq_epi32(
+            _mm256_loadu_si256((const __m256i *)(a + i + 0)), needle));
+        a1 = _mm256_sub_epi32(a1, _mm256_cmpeq_epi32(
+            _mm256_loadu_si256((const __m256i *)(a + i + 8)), needle));
+        a2 = _mm256_sub_epi32(a2, _mm256_cmpeq_epi32(
+            _mm256_loadu_si256((const __m256i *)(a + i + 16)), needle));
+        a3 = _mm256_sub_epi32(a3, _mm256_cmpeq_epi32(
+            _mm256_loadu_si256((const __m256i *)(a + i + 24)), needle));
+    }
+    __m256i acc = _mm256_add_epi32(_mm256_add_epi32(a0, a1),
+                                   _mm256_add_epi32(a2, a3));
+    for (; i + 8 <= n; i += 8) {
+        __m256i eq = _mm256_cmpeq_epi32(
+            _mm256_loadu_si256((const __m256i *)(a + i)), needle);
+        acc = _mm256_sub_epi32(acc, eq);
+    }
+    int lane[8];
+    _mm256_storeu_si256((__m256i *)lane, acc);
+    size_t c = (size_t)lane[0] + (size_t)lane[1] + (size_t)lane[2]
+             + (size_t)lane[3] + (size_t)lane[4] + (size_t)lane[5]
+             + (size_t)lane[6] + (size_t)lane[7];
+    for (; i < n; i++) c += (size_t)(a[i] == v);
+    return c;
+}
+#endif
+
+size_t p2_count_eq(const int *a, size_t n, int v) {
+    if (n == 0 || a == NULL) return 0;
+#if defined(__x86_64__) && defined(__GNUC__)
+    static int avx2_ok = -1;
+    if (avx2_ok < 0) {
+        __builtin_cpu_init();
+        avx2_ok = __builtin_cpu_supports("avx2") ? 1 : 0;
+    }
+    if (avx2_ok) return count_eq_avx2(a, n, v);
+#endif
+    return count_eq_scalar(a, n, v);
 }
 
 size_t p2_count_range(const int *a, size_t n, int lo, int hi) {
     size_t c = 0;
     for (size_t i = 0; i < n; i++) if (a[i] >= lo && a[i] <= hi) c++;
     return c;
+}
+
+/* 整批分段计数：B 个 (段, 目标值) 请求一次 FFI 完成，避免逐批封送。 */
+size_t p2_count_batches(const int *data, const size_t *off,
+                        const int *targets, size_t B, size_t *counts) {
+    if (counts == NULL) return B;
+    if (B == 0) return 0;
+    if (data == NULL || off == NULL || targets == NULL) {
+        for (size_t b = 0; b < B; b++) counts[b] = 0;
+        return B;
+    }
+    for (size_t b = 0; b < B; b++) {
+        size_t lo = off[b];
+        size_t hi = off[b + 1];
+        counts[b] = (hi >= lo) ? p2_count_eq(data + lo, hi - lo, targets[b]) : 0;
+    }
+    return B;
 }
 
 /* 直方图：每落一个点都从头数一次 lo/hi */

@@ -14,6 +14,13 @@ long   p2_max_int(const int *a, size_t n);
 size_t p2_count_eq(const int *a, size_t n, int v);
 size_t p2_count_range(const int *a, size_t n, int lo, int hi);
 
+/* 批次等值计数（服务端统计路径的整批入口）：
+ * data 被 off[b]..off[b+1) 切成 B 段（off 长度 B+1，off[0]=0，单调不减），
+ * 第 b 段数 targets[b] 在本段内的出现次数，结果写 counts[b]。
+ * 一次调用完成全部 B 次计数；内核零堆分配。 */
+size_t p2_count_batches(const int *data, const size_t *off,
+                        const int *targets, size_t B, size_t *counts);
+
 void   p2_histogram(const int *a, size_t n, int *bins, size_t nbins, int lo, int hi);
 void   p2_prefix_sum(const double *a, size_t n, double *out);
 void   p2_moving_avg(const double *a, size_t n, size_t w, double *out);
