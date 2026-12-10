@@ -26,6 +26,9 @@ build/$(MODE)/test_perf2: tests/test_perf2.c build/$(MODE)/perf2.o | build/$(MOD
 test: all
 	./build/$(MODE)/test_perf2
 
+test-py: all
+	python3 tests/test_corr.py
+
 bench: all
 	python3 bench/bench.py
 

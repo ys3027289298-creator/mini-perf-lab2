@@ -145,18 +145,67 @@ void p2_moving_avg(const double *a, size_t n, size_t w, double *out) {
     }
 }
 
-/* 相关系数：每对都重算两边的均值 */
+/* 成对求和累加器：槽 k 在计数第 k 位置位时有效，缓存 2^k 个元素的块和。
+ * 新值按二进制进位与等权块合并，结合顺序等价递归 pairwise summation，
+ * 舍入误差 O(eps*log n)（朴素顺序累加是 O(eps*n)）；只用 log2(n) 个槽、
+ * 全部在栈上、零堆分配。64 槽足够 2^64 个元素。 */
+typedef struct {
+    double lv[64];
+    unsigned long cnt;
+} p2_acc;
+
+static void p2_acc_add(p2_acc *a, double v) {
+    unsigned long c = a->cnt;
+    int k = 0;
+    while (c & (1UL << k)) {   /* 该规模已有块：合并后进位 */
+        v = a->lv[k] + v;
+        k++;
+    }
+    a->lv[k] = v;
+    a->cnt = c + 1;
+}
+
+static double p2_acc_total(const p2_acc *a) {
+    double s = 0.0;
+    for (int k = 0; k < 64; k++)
+        if (a->cnt & (1UL << k)) s += a->lv[k];
+    return s;
+}
+
+/* 相关系数：两遍扫描 O(n)，全程零堆分配（仅栈上 5 个累加器，约 2.6KB）。
+ * 第一遍成对求和得均值，第二遍累加离差乘积；成对求和保证大偏移、
+ * 量纲悬殊下仍有 O(eps log n) 精度，结果与逐对累加差不超过最后一位。
+ * 任一方差为 0 返回 0；结果夹到 [-1, 1]，完全正相关严格得 1。 */
 double p2_corr(const double *x, const double *y, size_t n) {
     if (n < 2) return 0.0;
-    double sxy = 0, sxx = 0, syy = 0;
+    p2_acc sx = {0}, sy = {0};
     for (size_t i = 0; i < n; i++) {
-        double mx = p2_mean(x, n), my = p2_mean(y, n);
-        sxy += (x[i] - mx) * (y[i] - my);
-        sxx += (x[i] - mx) * (x[i] - mx);
-        syy += (y[i] - my) * (y[i] - my);
+        p2_acc_add(&sx, x[i]);
+        p2_acc_add(&sy, y[i]);
     }
-    if (sxx <= 0 || syy <= 0) return 0.0;
-    return sxy / sqrt(sxx * syy);
+    double mx = p2_acc_total(&sx) / (double)n;
+    double my = p2_acc_total(&sy) / (double)n;
+    p2_acc sxy = {0}, sxx = {0}, syy = {0};
+    for (size_t i = 0; i < n; i++) {
+        double dx = x[i] - mx, dy = y[i] - my;
+        p2_acc_add(&sxy, dx * dy);
+        p2_acc_add(&sxx, dx * dx);
+        p2_acc_add(&syy, dy * dy);
+    }
+    double vxx = p2_acc_total(&sxx), vyy = p2_acc_total(&syy);
+    if (vxx <= 0.0 || vyy <= 0.0) return 0.0;
+    double r = p2_acc_total(&sxy) / sqrt(vxx * vyy);
+    if (r > 1.0) r = 1.0;
+    else if (r < -1.0) r = -1.0;
+    return r;
+}
+
+/* 批量相关系数：m 对列，每对长度 n，连续存放，一次调用算完。
+ * 全程不分配、不拷贝（O(1) 额外空间），结果写入 out。 */
+void p2_corr_batch(const double *x, const double *y, size_t n, size_t m, double *out) {
+    for (size_t k = 0; k < m; k++) {
+        out[k] = p2_corr(x + k * n, y + k * n, n);
+    }
 }
 
 size_t p2_group_count(const int *keys, size_t n, int *uniq, size_t *counts) {

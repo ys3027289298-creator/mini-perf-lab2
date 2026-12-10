@@ -25,7 +25,20 @@ int main(void) {
     double ma[10];
     p2_moving_avg(v, 10, 3, ma);
     printf("moving[0] %.3f (expect 2)\n", ma[0]);
-    printf("corr %.3f\n", p2_corr(v, v, 10));
+    printf("corr self  %.6f (expect 1.0)\n", p2_corr(v, v, 10));
+    double neg[10] = {10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
+    printf("corr neg   %.6f (expect -1.0)\n", p2_corr(v, neg, 10));
+    double cst[10] = {5, 5, 5, 5, 5, 5, 5, 5, 5, 5};
+    printf("corr const %.6f (expect 0.0, 零方差)\n", p2_corr(v, cst, 10));
+    printf("corr n<2   %.6f (expect 0.0)\n", p2_corr(v, neg, 1));
+    /* 大偏移完全正相关：考验成对求和的数值稳定，必须严格得 1 */
+    double big[1000], big2[1000];
+    for (int i = 0; i < 1000; i++) { big[i] = 1e12 + (double)i; big2[i] = big[i]; }
+    printf("corr big-shift %.6f (expect 1.0)\n", p2_corr(big, big2, 1000));
+    /* 批量：两对列连续存放。第二对 (10,9,8) 与 (8,7,6) 同向，实为正相关 */
+    double bx[6] = {1, 2, 3, 10, 9, 8}, by[6] = {2, 4, 6, 8, 7, 6}, bout[2];
+    p2_corr_batch(bx, by, 3, 2, bout);
+    printf("corr_batch %.6f %.6f (expect 1.000000 1.000000)\n", bout[0], bout[1]);
     int keys[6] = {1, 2, 1, 2, 3, 1};
     int uniq[6]; size_t cnt[6];
     size_t m = p2_group_count(keys, 6, uniq, cnt);

@@ -18,6 +18,7 @@ void   p2_histogram(const int *a, size_t n, int *bins, size_t nbins, int lo, int
 void   p2_prefix_sum(const double *a, size_t n, double *out);
 void   p2_moving_avg(const double *a, size_t n, size_t w, double *out);
 double p2_corr(const double *x, const double *y, size_t n);
+void   p2_corr_batch(const double *x, const double *y, size_t n, size_t m, double *out);
 
 size_t p2_group_count(const int *keys, size_t n, int *uniq, size_t *counts);
 double p2_group_mean(const int *keys, const double *vals, size_t n, int *uniq, double *means);
