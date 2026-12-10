@@ -23,11 +23,19 @@ build/$(MODE)/libperf2.so: build/$(MODE)/perf2.o
 build/$(MODE)/test_perf2: tests/test_perf2.c build/$(MODE)/perf2.o | build/$(MODE)
 	$(CC) $(CFLAGS) $< build/$(MODE)/perf2.o $(LDFLAGS) -lm -o $@
 
+build/$(MODE)/bench_group_mean: bench/bench_group_mean.c build/$(MODE)/perf2.o | build/$(MODE)
+	$(CC) -D_POSIX_C_SOURCE=200809L -std=c11 -Wall -Wextra -Iinclude -O2 $< build/$(MODE)/perf2.o $(LDFLAGS) -lm -o $@
+
 test: all
 	./build/$(MODE)/test_perf2
+	python3 -I tests/test_group_mean.py
 
-bench: all
+bench: all build/$(MODE)/bench_group_mean
 	python3 bench/bench.py
+	@echo
+	build/$(MODE)/bench_group_mean
+	@echo
+	python3 -I bench/bench_group_mean.py
 
 clean:
 	rm -rf build

@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdint.h>
 
 static int cmp_d(const void *a, const void *b) {
     double x = *(const double *)a, y = *(const double *)b;
@@ -170,20 +171,86 @@ size_t p2_group_count(const int *keys, size_t n, int *uniq, size_t *counts) {
     return m;
 }
 
+/* 组均值：开放寻址哈希表，整批一次过；工作内存按组数 m 分配，与 n 无关。
+ *
+ * 三块独立分配（ng = 当前组数，cap 恒为 2 的幂）：
+ *   size_t  *gcnt  每组计数，容量 ng，realloc 独立增长
+ *   int     *gkey  每组的键（首见顺序即输出顺序），容量 ng，独立增长
+ *   int32_t *slot  哈希槽，容量 cap，存组号 id；0 为空（id 从 1 起，下标 id-1）
+ * 扩容槽位时只重哈希 slot，gkey/gcnt 不动，杜绝搬移重叠。
+ * 组和直接累加进调用方的 means[id-1]，不占额外堆。装载阈值 cap*3/4。 */
+static size_t p2_gm_hash(int key, size_t mask) {
+    uint64_t h = (uint64_t)(uint32_t)key * 0x9E3779B97F4A7C15ULL;
+    return (size_t)(h >> 32) & mask;
+}
+
 double p2_group_mean(const int *keys, const double *vals, size_t n, int *uniq, double *means) {
-    size_t m = 0;
-    size_t *cnt = (size_t *)calloc(n ? n : 1, sizeof(size_t));
-    if (!cnt) return 0.0;
+    if (n == 0) return 0.0;
+
+    size_t cap = 64;                 /* 槽容量（2 的幂） */
+    size_t gcap = 16;                /* gkey/gcnt 容量（按组数线性扩） */
+    size_t used = 0;
+    size_t ng = 0;
+    size_t *gcnt = (size_t *)malloc(gcap * sizeof(size_t));
+    int *gkey = (int *)malloc(gcap * sizeof(int));
+    int32_t *slot = (int32_t *)calloc(cap, sizeof(int32_t));
+    if (!gcnt || !gkey || !slot) { free(gcnt); free(gkey); free(slot); return 0.0; }
+
     for (size_t i = 0; i < n; i++) {
-        size_t f = m;
-        for (size_t j = 0; j < m; j++) if (uniq[j] == keys[i]) { f = j; break; }
-        if (f == m) { uniq[m] = keys[i]; means[m] = 0; cnt[m] = 0; m++; }
-        means[f] += vals[i];
-        cnt[f]++;
+        if (used + (used >> 1) >= cap) {              /* 槽装载率到 3/4，槽扩到 2 倍 */
+            size_t ncap = cap << 1;
+            int32_t *ns = (int32_t *)calloc(ncap, sizeof(int32_t));
+            if (!ns) { free(gcnt); free(gkey); free(slot); return 0.0; }
+            size_t nmask = ncap - 1;
+            for (size_t g = 0; g < ng; g++) {         /* gkey/gcnt 不动，只重建槽 */
+                size_t p = p2_gm_hash(gkey[g], nmask);
+                while (ns[p]) p = (p + 1) & nmask;
+                ns[p] = (int32_t)(g + 1);
+            }
+            free(slot);
+            slot = ns;
+            cap = ncap;
+        }
+
+        size_t mask = cap - 1;
+        int k = keys[i];
+        size_t p = p2_gm_hash(k, mask);
+        int32_t id = slot[p];
+        while (id && gkey[id - 1] != k) {
+            p = (p + 1) & mask;
+            id = slot[p];
+        }
+        if (!id) {
+            if (ng == gcap) {                          /* 组数组按需翻倍 */
+                gcap <<= 1;
+                size_t *nc = (size_t *)realloc(gcnt, gcap * sizeof(size_t));
+                int *nk = (int *)realloc(gkey, gcap * sizeof(int));
+                if (!nc || !nk) {
+                    if (nc) gcnt = nc;
+                    if (nk) gkey = nk;
+                    free(gcnt); free(gkey); free(slot);
+                    return 0.0;
+                }
+                gcnt = nc;
+                gkey = nk;
+            }
+            id = (int32_t)++ng;
+            slot[p] = id;
+            gkey[ng - 1] = k;
+            gcnt[ng - 1] = 0;
+            means[ng - 1] = 0.0;
+            uniq[ng - 1] = k;
+            used++;
+        }
+        means[id - 1] += vals[i];
+        gcnt[id - 1]++;
     }
-    for (size_t j = 0; j < m; j++) if (cnt[j]) means[j] /= (double)cnt[j];
-    free(cnt);
-    return (double)m;
+
+    for (size_t g = 0; g < ng; g++) means[g] /= (double)gcnt[g];
+    free(gcnt);
+    free(gkey);
+    free(slot);
+    return (double)ng;
 }
 
 size_t p2_top_freq(const int *a, size_t n, int *vals, size_t *freqs, size_t k) {

@@ -27,7 +27,7 @@ def main():
         ("prefix", perf2.prefix, (xs,)),
         ("moving", lambda a: perf2.moving(a, 32), (xs,)),
         ("corr", perf2.corr, (xs, ys)),
-        ("entropy", lambda a: perf2.entropy([int(v) for v in a]), ([float(int(v)) for v in [int(x) for x in xs]],)),
+        ("entropy", lambda a: perf2.entropy([int(x) for x in a]), ([int(x) for x in xs],)),
     ):
         print(f"  {name:10s} {timed(fn, *args)*1e3:8.2f} ms")
 
