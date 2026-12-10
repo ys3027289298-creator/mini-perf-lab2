@@ -357,12 +357,45 @@ double p2_gini(const double *a, size_t n) {
     return g / ((double)n * s);
 }
 
+/* 滑动最大值（O(n*w) 基线 / 差分测试的 oracle）：
+ * 每个窗口覆盖半开区间 [i, i+w)，即恰好 w 个元素，首窗是 a[0..w-1]，
+ * 右端不含 a[w]。题面采样到的“w=32 首值却是前 33 个的最大、
+ * w=1024 却是前 1025 个的最大”，正是把右端点写成闭区间 [i, i+w]
+ * 的 off-by-one；本实现的循环上界 j < w 与此处的 i+w <= n 都按半开区间。 */
 void p2_moving_max(const double *a, size_t n, size_t w, double *out) {
     for (size_t i = 0; i + w <= n; i++) {
         double m = a[i];
         for (size_t j = 1; j < w; j++) if (a[i + j] > m) m = a[i + j];
         out[i] = m;
     }
+}
+
+/* 滑动最大值快路径：单调递减下标队列，O(n) 时间、O(n) 下标缓冲，
+ * 与窗口大小 w 无关（w=1024 与 w=32 同为线性一遍）。
+ * q[head..tail) 中按下标递增、对应值从队首到队尾严格递减（遇到相等值时
+ * 新下标替换旧下标，停留更久且最大值不变）；每个下标至多入队、出队各一次，
+ * 队首 q[head] 即当前窗口 [i-w+1, i] 的最大值位置。
+ * 过期判定删掉所有 <= i-w 的队首下标（i-w 正是本档滑出的那个元素）。
+ * 只 malloc 一块队列；分配失败则退回上面的暴力实现，语义不变。 */
+void p2_sliding_max(const double *restrict a, size_t n, size_t w,
+                    double *restrict out) {
+    if (w == 0 || n < w) return;
+    size_t *q = (size_t *)malloc((n ? n : 1) * sizeof(size_t));
+    if (!q) {
+        p2_moving_max(a, n, w, out);
+        return;
+    }
+    size_t head = 0, tail = 0;
+    for (size_t i = 0; i < n; i++) {
+        double ai = a[i];
+        while (head < tail && a[q[tail - 1]] <= ai) tail--;
+        q[tail++] = i;
+        if (i >= w) {
+            while (head < tail && q[head] <= i - w) head++;
+        }
+        if (i >= w - 1) out[i - (w - 1)] = a[q[head]];
+    }
+    free(q);
 }
 
 void p2_moving_min(const double *a, size_t n, size_t w, double *out) {

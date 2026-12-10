@@ -53,6 +53,13 @@ void   p2_moving_std(const double *a, size_t n, size_t w, double *out);
 void   p2_ewma(const double *a, size_t n, double alpha, double *out);
 void   p2_cummax(const double *a, size_t n, double *out);
 
+/* 滑动窗口最大值快路径：单调队列 O(n)，与窗口大小 w 无关。
+ * out[i] = max(a[i], ..., a[i+w-1])，共 n-w+1 项（第 i 项对应半开区间
+ * [i, i+w)，恰好 w 个元素，不含 i+w）；w==0 或 n<w 时不写 out。
+ * 队列只存下标，单次 malloc 一块至多 n 个 size_t；分配失败时退回
+ * p2_moving_max 的逐窗口暴力算法，结果语义不变。out 不得与 a 别名。 */
+void   p2_sliding_max(const double *a, size_t n, size_t w, double *out);
+
 /* ---- 第二批：组聚合 ---- */
 double p2_group_min(const int *keys, const double *vals, size_t n, int *uniq, double *mins);
 double p2_group_max(const int *keys, const double *vals, size_t n, int *uniq, double *maxs);
