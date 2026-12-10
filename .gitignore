@@ -3,3 +3,6 @@ build/
 *.so
 *.d
 __pycache__/
+
+# 验收结果数据库（可复现，运行 make bench-histogram 重新生成）
+bench/*.db

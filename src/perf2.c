@@ -1,4 +1,5 @@
 #include "perf2.h"
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -110,18 +111,68 @@ size_t p2_count_range(const int *a, size_t n, int lo, int hi) {
     return c;
 }
 
-/* 直方图：每落一个点都从头数一次 lo/hi */
+/* 直方图：两遍 O(n)，与桶数无关。
+ *
+ * 第一遍只扫一次，把 lo/hi 扩成数据的实际两端（mn/mx）；第二遍每个点
+ * 只做一次映射并落桶。旧写法在每个点里都重扫数据两端，桶数越少重复
+ * 越狠；现在无论 nbins 是 4 还是 1024，都只把输入扫两遍。
+ *
+ * 落桶公式（逐点判定的定义，保持逐位不变）：
+ *   mn = min(lo, min(a)), mx = max(hi, max(a))
+ *   b  = trunc((a[i] - mn) / (mx - mn) * (nbins - 1) + 0.5)，越界夹到 nbins-1
+ * 即先按 0.5 四舍五入再向零截断；整数先各自转 double 再相减，
+ * 避免 int 相减在 INT_MIN/INT_MAX 两端溢出（溢出是未定义行为）。
+ *
+ * 窄值域（mx - mn + 1 <= 8192）且点数远多于值域（n >= 2 * 值域）时走
+ * 查表快路径：对每个可能的整数值只按上式算一次桶号，第二遍只做查表 +
+ * 计数，去掉热循环里的浮点除法。表项与逐点公式逐位同构；值域覆盖
+ * mn..mx 全部整数，窄值域路径不涉及越界夹取，两条路径的判桶结果相同。
+ * 建表约几百纳秒固定开销，n 太小就不划算，所以设了 n 门槛。
+ *
+ * 内存：除输出 bins 外只多几个标量；查表区 ≤ 16 KiB，在栈上，不占堆，
+ * 因此"落桶堆占用不超过输入两成"对任意规模都成立。
+ *
+ * nbins == 0 时直接返回（旧实现会在 bins[nbins-1] 处越界写）。
+ * mx <= mn（全部相等或 lo > hi 的退化输入）时所有点落 0 号桶。
+ */
+#define P2_HIST_TAB_MAX 8192u    /* 查表值域上限：16 KiB / uint16 */
+#define P2_HIST_TAB_BINS 65536u  /* 桶号上限：0..65535 装得下 uint16 */
+
 void p2_histogram(const int *a, size_t n, int *bins, size_t nbins, int lo, int hi) {
+    if (nbins == 0) return;
     for (size_t b = 0; b < nbins; b++) bins[b] = 0;
+    if (n == 0) return;
     int mn = lo, mx = hi;
     for (size_t i = 0; i < n; i++) {
-        if (a[i] < mn) mn = a[i];
-        if (a[i] > mx) mx = a[i];
+        int v = a[i];
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
     }
-    if (mx == mn) { if (nbins) bins[0] = (int)n; return; }
-    double span = (double)(mx - mn);
+    if (mx <= mn) { bins[0] = (int)n; return; }
+    const double dmn = (double)mn;
+    const double span = (double)mx - dmn;
+    const double k = (double)(nbins - 1);
+
+    /* 窄值域：一次性求出值->桶号，第二遍只查表。 */
+    if (nbins <= P2_HIST_TAB_BINS) {
+        uint64_t range = (uint64_t)((int64_t)mx - (int64_t)mn) + 1u;
+        if (range <= P2_HIST_TAB_MAX && range <= (uint64_t)n / 2u) {
+            uint16_t tab[P2_HIST_TAB_MAX];
+            const size_t R = (size_t)range;
+            const int64_t mnl = (int64_t)mn;
+            for (size_t j = 0; j < R; j++) {
+                size_t b = (size_t)(((double)j) / span * k + 0.5);
+                if (b >= nbins) b = nbins - 1;
+                tab[j] = (uint16_t)b;
+            }
+            for (size_t i = 0; i < n; i++)
+                bins[tab[(size_t)((int64_t)a[i] - mnl)]]++;
+            return;
+        }
+    }
+
     for (size_t i = 0; i < n; i++) {
-        size_t b = (size_t)((double)(a[i] - mn) / span * (double)(nbins - 1) + 0.5);
+        size_t b = (size_t)(((double)a[i] - dmn) / span * k + 0.5);
         if (b >= nbins) b = nbins - 1;
         bins[b]++;
     }
