@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>落桶分层台</title>
+<style>
+  :root { --bd:#d9dee7; --mut:#6b7280; --ac:#2563eb; --bg:#f7f8fa; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 system-ui,"Segoe UI",sans-serif;
+         color:#1f2937; background:var(--bg); }
+  header { padding:16px 24px; background:#fff; border-bottom:1px solid var(--bd); }
+  header h1 { margin:0; font-size:18px; }
+  header p { margin:4px 0 0; color:var(--mut); font-size:13px; }
+  main { display:grid; grid-template-columns:320px 1fr; gap:16px; padding:16px 24px; }
+  .card { background:#fff; border:1px solid var(--bd); border-radius:10px; padding:16px; }
+  .card h2 { margin:0 0 12px; font-size:15px; }
+  label { display:block; font-size:12px; color:var(--mut); margin:10px 0 4px; }
+  input, select { width:100%; padding:7px 9px; border:1px solid var(--bd);
+                  border-radius:7px; font:inherit; }
+  button { margin-top:14px; width:100%; padding:9px; border:0; border-radius:7px;
+           background:var(--ac); color:#fff; font:inherit; cursor:pointer; }
+  button:hover { filter:brightness(1.05); }
+  .muted { color:var(--mut); font-size:12px; }
+  .batch { border:1px solid var(--bd); border-radius:8px; padding:10px 12px;
+           margin-bottom:8px; cursor:pointer; }
+  .batch:hover { border-color:var(--ac); }
+  .batch.active { border-color:var(--ac); box-shadow:0 0 0 1px var(--ac) inset; }
+  .batch .meta { font-size:12px; color:var(--mut); }
+  table { border-collapse:collapse; width:100%; font-size:13px; }
+  th, td { border:1px solid var(--bd); padding:5px 8px; text-align:right; }
+  th:first-child, td:first-child { text-align:left; }
+  .bar { height:10px; background:var(--ac); border-radius:2px; opacity:.85; }
+  .barcell { width:40%; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px;
+          background:#eef2ff; color:#3730a3; font-size:12px; }
+  #status { margin-top:10px; font-size:12px; min-height:18px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>按边界落桶 · 分层计数台</h1>
+  <p>服务端会话式落桶（整批两次封送），桶号写入分层表；前端按接口查看每批各层多少条。</p>
+</header>
+<main>
+  <section class="card">
+    <h2>1. 登记边界</h2>
+    <label>边界个数 ne</label>
+    <input id="ne" type="number" value="20" min="1" max="1000">
+    <label>分布</label>
+    <select id="dist">
+      <option value="uniform">等距边界（uniform 算术路径）</option>
+      <option value="nonuniform">随机间距（LUT 路径）</option>
+    </select>
+    <label>粗层粒度（每层含多少细桶）</label>
+    <input id="width" type="number" value="4" min="1">
+    <button id="mkEdge">登记边界并建会话</button>
+
+    <h2 style="margin-top:22px">2. 提交一批数据</h2>
+    <label>每批数据量 n</label>
+    <input id="n" type="number" value="5000" min="1">
+    <label>数据分布</label>
+    <select id="skew">
+      <option value="random">随机</option>
+      <option value="low">全落 0 号桶</option>
+      <option value="high">全落末桶</option>
+    </select>
+    <button id="send">提交批次（落桶+写分层表）</button>
+    <div id="status" class="muted"></div>
+  </section>
+
+  <section class="card">
+    <h2>批次（点击查看分层）</h2>
+    <div id="batches" class="muted">尚无批次</div>
+    <h2 style="margin-top:20px" id="layerTitle">各层条数</h2>
+    <div id="layers" class="muted">选择左侧批次后展示</div>
+  </section>
+</main>
+
+<script>
+let currentEdge = null;
+let currentBatch = null;
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  if (!r.ok) throw new Error((await r.json()).error || r.status);
+  return r.json();
+}
+function status(msg, isErr) {
+  const el = document.getElementById('status');
+  el.textContent = msg;
+  el.style.color = isErr ? '#b91c1c' : '#16a34a';
+}
+
+document.getElementById('mkEdge').onclick = async () => {
+  const ne = +document.getElementById('ne').value;
+  const width = +document.getElementById('width').value;
+  const uniform = document.getElementById('dist').value === 'uniform';
+  const edges = [];
+  if (uniform) {
+    for (let i = 1; i <= ne; i++) edges.push(i * 1000 / (ne + 1));
+  } else {
+    let acc = 0;
+    for (let i = 0; i < ne; i++) { acc += 1 + (i * 37) % 99; edges.push(acc); }
+  }
+  const res = await api('/api/edges', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({name: 'edge-' + ne, edges, coarse_width: width})
+  });
+  currentEdge = res.edge_id;
+  status('已登记 edge_id=' + res.edge_id + '，会话就绪');
+  loadBatches();
+};
+
+document.getElementById('send').onclick = async () => {
+  if (!currentEdge) return status('请先登记边界', true);
+  const n = +document.getElementById('n').value;
+  const skew = document.getElementById('skew').value;
+  const values = [];
+  for (let i = 0; i < n; i++) {
+    if (skew === 'low') values.push(-1000 + (i % 3));
+    else if (skew === 'high') values.push(1e6 + (i % 3));
+    else values.push(((i * 37 + (i % 13)) % 1100) - 50);
+  }
+  status('落桶中…');
+  const res = await api('/api/batches', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({edge_id: currentEdge, values})
+  });
+  status(`批次 ${res.batch_id} 完成：策略 ${res.strategy}，` +
+         `${res.elapsed_us} μs，工作集 ${(res.work_ratio * 100).toFixed(1)}%`);
+  await loadBatches();
+  showBatch(res.batch_id);
+};
+
+async function loadBatches() {
+  const rows = await api('/api/batches');
+  const box = document.getElementById('batches');
+  if (!rows.length) { box.textContent = '尚无批次'; return; }
+  box.innerHTML = rows.map(r => `
+    <div class="batch" data-id="${r.batch_id}">
+      <div>#${r.batch_id} <span class="pill">${r.strategy}</span>
+           edge=${r.edge_id} n=${r.n}</div>
+      <div class="meta">耗时 ${r.elapsed_us} μs · 工作集 ${(r.work_ratio*100).toFixed(1)}%</div>
+    </div>`).join('');
+  box.querySelectorAll('.batch').forEach(el =>
+    el.onclick = () => showBatch(+el.dataset.id));
+}
+
+async function showBatch(id) {
+  currentBatch = id;
+  document.querySelectorAll('.batch').forEach(el =>
+    el.classList.toggle('active', +el.dataset.id === id));
+  const data = await api(`/api/batches/${id}/layers`);
+  document.getElementById('layerTitle').textContent =
+    `批次 #${id} 各粗层条数（共 ${data.layers.length} 层）`;
+  const max = Math.max(1, ...data.layers.map(l => l.count));
+  const total = data.layers.reduce((s, l) => s + l.count, 0);
+  let html = `<table><tr><th>层</th><th>条数</th><th class="barcell">占比</th></tr>`;
+  for (const l of data.layers) {
+    const pct = (l.count / total * 100).toFixed(1);
+    html += `<tr><td>${l.layer}</td><td>${l.count}</td>
+      <td class="barcell"><div class="bar" style="width:${l.count/max*100}%"></div>
+      <span class="muted">${pct}%</span></td></tr>`;
+  }
+  html += `</table><p class="muted">各层合计 ${total} 条，应等于该批 n。</p>`;
+  document.getElementById('layers').innerHTML = html;
+}
+
+loadBatches();
+</script>
+</body>
+</html>
