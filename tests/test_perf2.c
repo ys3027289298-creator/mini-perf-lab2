@@ -42,5 +42,22 @@ int main(void) {
     printf("entropy %.3f\n", p2_entropy(iv, 10));
     printf("skew %.4f (expect 0)\n", p2_skewness(v, 10));
     printf("zmax %.4f\n", p2_zscore_max(v, 10));
+
+    /* 经验分布：最后一点必须恰为 1，中间各点与逐个比较一致 */
+    double co[10];
+    p2_cdf(v, 10, co);
+    printf("cdf last %.3f (expect 1)\n", co[9]);
+    int cv_ok = 1;
+    for (size_t i = 0; i < 10; i++) {
+        size_t c = 0;
+        for (size_t j = 0; j < 10; j++) if (v[j] <= v[i]) c++;
+        if (co[i] != (double)c / 10.0) cv_ok = 0;
+    }
+    printf("cdf vs pairwise exact %s\n", cv_ok ? "yes" : "NO");
+    /* 原地输出：输入全不同时，p2_cdf(v, 10, v) 的结果应恰为 1..10 的秩/10 */
+    double ip[10];
+    memcpy(ip, v, sizeof(ip));
+    p2_cdf(ip, 10, ip);
+    printf("cdf in-place last %.3f (expect 1)\n", ip[9]);
     return 0;
 }

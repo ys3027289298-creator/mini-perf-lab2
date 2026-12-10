@@ -3,3 +3,7 @@ build/
 *.so
 *.d
 __pycache__/
+bench/*.db
+bench/*.db-wal
+bench/*.db-shm
+bench/*.db-journal

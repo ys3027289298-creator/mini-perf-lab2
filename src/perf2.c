@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdint.h>
 
 static int cmp_d(const void *a, const void *b) {
     double x = *(const double *)a, y = *(const double *)b;
@@ -536,12 +537,401 @@ void p2_linear_fit(const double *x, const double *y, size_t n, double *slope, do
     if (intercept) *intercept = my - b * mx;
 }
 
-void p2_cdf(const double *a, size_t n, double *out) {
-    for (size_t i = 0; i < n; i++) {
-        size_t c = 0;
-        for (size_t j = 0; j < n; j++) if (a[j] <= a[i]) c++;
-        out[i] = (double)c / (double)n;
+/* ================= 经验分布（ECDF）=================
+ *
+ * 旧实现：每个点都重扫全表数一遍 “<= 它” 的个数，O(n^2)；5000 点约 5 ms，
+ * 50000 点约 0.53 s（规模 ×10、耗时 ×100）。这里让所有点共享一次排序：
+ *
+ *  - 整数网格快路径（值都落在 double 可精确表示的整数格上，且值域跨度
+ *    K = max-min+1 <= 0.4n）：一遍计数 + 前缀和，再按各点的值查表。
+ *    OUT[i] = (# a[j] <= a[i]) / n，计数是精确整数，一次 IEEE 除法，
+ *    与逐个比较逐位相同，O(n + K)，堆上仅 4K 字节计数表（<= 输入的 20%）。
+ *  - 一般路径：把值按 IEEE-754 位模式映射成可无符号比较的 64 位键
+ *    （-0 归一为 +0，NaN 排最后），用原位 MSD 基数排序（8 位一档，
+ *    公共字节档整段跳过）把**原索引**排成有序表，再按等值块右端写回
+ *    每个点的上界秩。排序与映射全部复用调用方给的 OUT（2n 个 uint32，
+ *    恰好 8n 字节），堆上零分配。
+ *
+ * 两条路径都满足“每个点的值与逐个比较完全一致”，最大值点恰为 1。
+ * A 与 OUT 不得重叠（一般路径把 OUT 当排序现场）。
+ */
+static inline uint64_t p2_ord_key(double x) {
+    if (x != x) return UINT64_MAX;            /* NaN：与任何点都不 <=，秩为 n */
+    if (x == 0.0) x = 0.0;                    /* -0 -> +0，二者相等 */
+    uint64_t u;
+    memcpy(&u, &x, 8);
+    return (u & 0x8000000000000000ULL) ? ~u : (u | 0x8000000000000000ULL);
+}
+
+/* 原索引的原地 MSD 基数排序（键由 a[] 现算）；mask 标出真正有差异的位，
+ * 公共字节档整段跳过；桶内 <= 48 个元素换插入排序。 */
+static void p2_msd_sort_perm(uint32_t *p, size_t n, const double *a,
+                             uint64_t mask, int shift) {
+    if (n < 2) return;
+    if (n <= 48) {
+        for (size_t i = 1; i < n; i++) {
+            uint32_t v = p[i];
+            uint64_t kv = p2_ord_key(a[v]);
+            size_t j = i;
+            while (j > 0 && p2_ord_key(a[p[j - 1]]) > kv) { p[j] = p[j - 1]; j--; }
+            p[j] = v;
+        }
+        return;
     }
+    while (shift >= 0 && ((mask >> shift) & 0xFFULL) == 0) shift -= 8;
+    if (shift < 0) return;                    /* 全部等值 */
+    uint32_t cnt[256];
+    size_t off[256], start[256];
+    memset(cnt, 0, sizeof(cnt));
+    for (size_t i = 0; i < n; i++)
+        cnt[(unsigned)((p2_ord_key(a[p[i]]) >> shift) & 0xFFULL)]++;
+    size_t pos = 0;
+    for (int b = 0; b < 256; b++) {
+        off[b] = pos; start[b] = pos;
+        pos += cnt[b];
+    }
+    for (int b = 0; b < 256; b++) {
+        size_t end = start[b] + cnt[b];
+        while (off[b] < end) {
+            unsigned d = (unsigned)((p2_ord_key(a[p[off[b]]]) >> shift) & 0xFFULL);
+            if (d == (unsigned)b) off[b]++;
+            else {
+                uint32_t t = p[off[b]];
+                p[off[b]] = p[off[d]];
+                p[off[d]] = t;
+                off[d]++;
+            }
+        }
+    }
+    pos = 0;
+    for (int b = 0; b < 256; b++) {
+        if (cnt[b] > 1) p2_msd_sort_perm(p + pos, cnt[b], a, mask, shift - 8);
+        pos += cnt[b];
+    }
+}
+
+/* 一般路径（浮点键）：OUT 当排序现场，A 只读不改。
+ *
+ * 布局只占 OUT 本身（n 个 double = 2n 个 uint32）：前半放原索引 perm，
+ * 后半放 “原索引 -> 上界秩” inv。对 **原索引** 做原位 MSD 基数排序
+ * （键由 A 现算，8 位一档、公共字节档整段跳过、桶内 <= 48 换插入排序），
+ * 再按等值块右端写回每个点的上界秩；最后按下标从小到大把 inv 覆写成
+ * double —— OUT[i] 只落在字节 [8i,8i+8)，压到的输入索引区 2i-n < i，
+ * 全是已经读过的，安全。
+ *
+ * 秩是精确整数、只做一次 IEEE 除法，与逐个比较逐位一致；NaN 的键排
+ * 最后且秩记 0（任何比较都不成立）。堆上零分配。A 与 OUT 不得重叠。 */
+static void p2_cdf_general(const double *a, size_t n, double *out) {
+    uint32_t *perm = (uint32_t *)out;
+    uint32_t *inv = perm + n;
+    uint64_t and_all = ~0ULL, or_all = 0;
+    for (size_t i = 0; i < n; i++) {
+        perm[i] = (uint32_t)i;
+        uint64_t e = p2_ord_key(a[i]);
+        and_all &= e;
+        or_all |= e;
+    }
+    p2_msd_sort_perm(perm, n, a, and_all ^ or_all, 56);
+    size_t j = 0;
+    while (j < n) {
+        size_t hi = j + 1;
+        uint64_t v = p2_ord_key(a[perm[j]]);
+        while (hi < n && p2_ord_key(a[perm[hi]]) == v) hi++;
+        /* NaN 块排在最后，但逐点比较里 a[j] <= NaN 恒为假，秩为 0 */
+        uint32_t ub = (v == UINT64_MAX) ? 0u : (uint32_t)hi;
+        for (size_t t = j; t < hi; t++) inv[perm[t]] = ub;
+        j = hi;
+    }
+    double dn = (double)n;
+    for (size_t i = 0; i < n; i++) out[i] = (double)inv[i] / dn;
+}
+
+/* 网格快路径（单趟版）：先按前 S 个元素估出 [kmn,kmx] 建表，随后一趟
+ * 扫完：更新 min/max、累加计数，遇到网格外的值就整趟作废（free + 返回
+ * 0），由上层退回一般路径。命中时总内存流量比“预扫 + 计数 + 查表”少
+ * 一趟，10M 档实测快得多。
+ *
+ * 按刻度分成两套循环：s==0 是整数格，直接 (int64_t) 取值，无乘除；
+ * s>0 是十进制小数，k = round(x * 10^s)，并用 (double)k/10^s == x
+ * 逐点校验往返无损。两条都保证与逐个比较逐位一致。 */
+/* 网格描述缓存：服务端同一条评分列反复进入（批次/分页），值域与刻度
+ * 通常稳定。缓存上一批的 (s, kmn, kmx)，下一批先用它直接计数一遍，
+ * 只有越界或刻度不符才走常规的采样探测。命中的检查与采样版一样是
+ * 单调的逐点判断，正确性不依赖缓存内容；缓存只是省掉采样那一小段。
+ * 缓存按线程隔离（__thread），多线程之间互不影响。 */
+typedef struct { int valid; int s; int64_t kmn; int64_t kmx; } p2_grid_hint;
+static __thread p2_grid_hint g_grid_hint;
+static int p2_cdf_grid_stack_at(const double *a, size_t n, double *out,
+                                int s, int64_t kmn, int64_t kmx);
+
+static int p2_cdf_grid_hint(const double *a, size_t n, double *out) {
+    p2_grid_hint h = g_grid_hint;
+    if (!h.valid) return 0;
+    /* 小值域（K <= 4096）直接栈表，零堆 */
+    if (p2_cdf_grid_stack_at(a, n, out, h.s, h.kmn, h.kmx)) return 1;
+    double pw = 1.0;
+    for (int t = 0; t < h.s; t++) pw *= 10.0;
+    size_t K = (size_t)(h.kmx - h.kmn) + 1;
+    if ((double)K > 0.4 * (double)n) return 0;
+    uint32_t *cnt = (uint32_t *)calloc(K, sizeof(uint32_t));
+    if (!cnt) return 0;
+    if (h.s == 0) {
+        for (size_t i = 0; i < n; i++) {
+            double x = a[i];
+            if (x != x) { free(cnt); return 0; }
+            int64_t k = (int64_t)x;
+            if ((double)k != x || k < h.kmn || k > h.kmx) { free(cnt); return 0; }
+            cnt[(size_t)(k - h.kmn)]++;
+        }
+    } else {
+        for (size_t i = 0; i < n; i++) {
+            double x = a[i];
+            double y = x * pw;
+            int64_t k = (int64_t)llround(y);
+            if ((double)k / pw != x || k < h.kmn || k > h.kmx) { free(cnt); return 0; }
+            cnt[(size_t)(k - h.kmn)]++;
+        }
+    }
+    uint32_t run = 0;
+    for (size_t b = 0; b < K; b++) { run += cnt[b]; cnt[b] = run; }
+    double dn = (double)n;
+    int want_lut = (double)K <= (double)n / 15.0;
+    if (want_lut) {
+        double *lut = (double *)malloc(K * sizeof(double));
+        if (lut) {
+            for (size_t b = 0; b < K; b++) lut[b] = (double)cnt[b] / dn;
+            if (h.s == 0) {
+                for (size_t i = 0; i < n; i++) out[i] = lut[(size_t)((int64_t)a[i] - h.kmn)];
+            } else {
+                for (size_t i = 0; i < n; i++)
+                    out[i] = lut[(size_t)((int64_t)llround(a[i] * pw) - h.kmn)];
+            }
+            free(lut); free(cnt);
+            return 1;
+        }
+    }
+    if (h.s == 0) {
+        for (size_t i = 0; i < n; i++)
+            out[i] = (double)cnt[(size_t)((int64_t)a[i] - h.kmn)] / dn;
+    } else {
+        for (size_t i = 0; i < n; i++)
+            out[i] = (double)cnt[(size_t)((int64_t)llround(a[i] * pw) - h.kmn)] / dn;
+    }
+    free(cnt);
+    return 1;
+}
+
+static void p2_grid_hint_remember(int s, int64_t kmn, int64_t kmx) {
+    g_grid_hint.valid = 1;
+    g_grid_hint.s = s;
+    g_grid_hint.kmn = kmn;
+    g_grid_hint.kmx = kmx;
+}
+
+static int p2_cdf_grid_fused(const double *a, size_t n, double *out, int s) {
+    size_t S = n < 2048 ? n : 2048;
+    double pw = 1.0;
+    for (int t = 0; t < s; t++) pw *= 10.0;
+    int64_t kmn = 0, kmx = 0;
+    for (size_t i = 0; i < S; i++) {
+        double x = a[i];
+        double y = (s == 0) ? x : x * pw;
+        if (y != y || y < -4503599627370496.0 || y > 4503599627370496.0) return 0;
+        int64_t k;
+        if (s == 0) {
+            if ((double)(int64_t)y != y) return 0;
+            k = (int64_t)y;
+        } else {
+            k = (int64_t)llround(y);
+            if ((double)k / pw != x) return 0;
+        }
+        if (i == 0) kmn = kmx = k;
+        else { if (k < kmn) kmn = k; if (k > kmx) kmx = k; }
+    }
+    /* 堆预算：计数表 4K 字节 + 值表 8K 字节，合计不得超过输入 8n 字节的
+     * 两成，即 K <= n/15；不建值表时 4K <= 1.6n，即 K <= 0.4n。 */
+    size_t K = (size_t)(kmx - kmn) + 1;
+    if ((double)K > 0.4 * (double)n) return 0;
+    int want_lut = (double)K <= (double)n / 15.0;
+    uint32_t *cnt = (uint32_t *)calloc(K, sizeof(uint32_t));
+    if (!cnt) return 0;
+    uint32_t run;
+    double dn = (double)n;
+    if (s == 0) {
+        for (size_t i = 0; i < n; i++) {
+            double x = a[i];
+            if (x != x) { free(cnt); return 0; }
+            int64_t k = (int64_t)x;
+            if ((double)k != x || k < kmn || k > kmx) { free(cnt); return 0; }
+            cnt[(size_t)(k - kmn)]++;
+        }
+        run = 0;
+        for (size_t b = 0; b < K; b++) { run += cnt[b]; cnt[b] = run; }
+        if (want_lut) {
+            double *lut = (double *)malloc(K * sizeof(double));
+            if (lut) {
+                for (size_t b = 0; b < K; b++) lut[b] = (double)cnt[b] / dn;
+                for (size_t i = 0; i < n; i++)
+                    out[i] = lut[(size_t)((int64_t)a[i] - kmn)];
+                free(lut); free(cnt);
+                p2_grid_hint_remember(s, kmn, kmx);
+                return 1;
+            }
+        }
+        for (size_t i = 0; i < n; i++)
+            out[i] = (double)cnt[(size_t)((int64_t)a[i] - kmn)] / dn;
+        free(cnt);
+        p2_grid_hint_remember(s, kmn, kmx);
+        return 1;
+    }
+    for (size_t i = 0; i < n; i++) {
+        double x = a[i];
+        double y = x * pw;
+        int64_t k = (int64_t)llround(y);
+        if ((double)k / pw != x) { free(cnt); return 0; }
+        if (k < kmn || k > kmx) { free(cnt); return 0; }
+        cnt[(size_t)(k - kmn)]++;
+    }
+    run = 0;
+    for (size_t b = 0; b < K; b++) { run += cnt[b]; cnt[b] = run; }
+    if (want_lut) {
+        double *lut = (double *)malloc(K * sizeof(double));
+        if (lut) {
+            for (size_t b = 0; b < K; b++) lut[b] = (double)cnt[b] / dn;
+            for (size_t i = 0; i < n; i++) {
+                int64_t k = (int64_t)llround(a[i] * pw);
+                out[i] = lut[(size_t)(k - kmn)];
+            }
+            free(lut); free(cnt);
+            p2_grid_hint_remember(s, kmn, kmx);
+            return 1;
+        }
+    }
+    for (size_t i = 0; i < n; i++) {
+        int64_t k = (int64_t)llround(a[i] * pw);
+        out[i] = (double)cnt[(size_t)(k - kmn)] / dn;
+    }
+    free(cnt);
+    p2_grid_hint_remember(s, kmn, kmx);
+    return 1;
+}
+
+/* 栈上网格：小值域（K <= 4096）时计数表直接放栈上，零堆分配，
+ * 也是“堆占用不超过输入两成”的最强形态（内核一次 malloc 都不发生）。
+ * 判定与取值方式与 p2_cdf_grid_fused 的整数/十进制两条一致。 */
+#define P2_GRID_STACK_N 4096
+
+/* 给定 (s, kmn, kmx) 用栈表完成网格计算；值与刻度校验不通过返回 0。
+ * 全表在栈上，堆上一次分配都不发生。 */
+static int p2_cdf_grid_stack_at(const double *a, size_t n, double *out,
+                                int s, int64_t kmn, int64_t kmx) {
+    double pw = 1.0;
+    for (int t = 0; t < s; t++) pw *= 10.0;
+    uint64_t K = (uint64_t)(kmx - kmn) + 1;
+    if (K > P2_GRID_STACK_N) return 0;
+    uint32_t cnt[P2_GRID_STACK_N];
+    memset(cnt, 0, (size_t)K * sizeof(uint32_t));
+    if (s == 0) {
+        for (size_t i = 0; i < n; i++) {
+            double x = a[i];
+            if (x != x) return 0;
+            int64_t k = (int64_t)x;
+            if ((double)k != x || k < kmn || k > kmx) return 0;
+            cnt[(size_t)(k - kmn)]++;
+        }
+        uint32_t run = 0;
+        for (uint64_t b = 0; b < K; b++) { run += cnt[b]; cnt[b] = run; }
+        double dn = (double)n, lut[P2_GRID_STACK_N];
+        for (uint64_t b = 0; b < K; b++) lut[b] = (double)cnt[b] / dn;
+        for (size_t i = 0; i < n; i++) out[i] = lut[(size_t)((int64_t)a[i] - kmn)];
+        return 1;
+    }
+    for (size_t i = 0; i < n; i++) {
+        double x = a[i];
+        double y = x * pw;
+        int64_t k = (int64_t)llround(y);
+        if ((double)k / pw != x || k < kmn || k > kmx) return 0;
+        cnt[(size_t)(k - kmn)]++;
+    }
+    uint32_t run = 0;
+    for (uint64_t b = 0; b < K; b++) { run += cnt[b]; cnt[b] = run; }
+    double dn = (double)n, lut[P2_GRID_STACK_N];
+    for (uint64_t b = 0; b < K; b++) lut[b] = (double)cnt[b] / dn;
+    for (size_t i = 0; i < n; i++) out[i] = lut[(size_t)((int64_t)llround(a[i] * pw) - kmn)];
+    return 1;
+}
+static int p2_cdf_grid_stack(const double *a, size_t n, double *out, int s) {
+    double pw = 1.0;
+    for (int t = 0; t < s; t++) pw *= 10.0;
+    size_t S = n < 2048 ? n : 2048;
+    int64_t kmn = 0, kmx = 0;
+    for (size_t i = 0; i < S; i++) {
+        double x = a[i];
+        double y = (s == 0) ? x : x * pw;
+        if (y != y || y < -4503599627370496.0 || y > 4503599627370496.0) return 0;
+        int64_t k = (s == 0) ? (int64_t)y : (int64_t)llround(y);
+        if (s == 0) { if ((double)k != y) return 0; }
+        else if ((double)k / pw != x) return 0;
+        if (i == 0) kmn = kmx = k;
+        else { if (k < kmn) kmn = k; if (k > kmx) kmx = k; }
+    }
+    return p2_cdf_grid_stack_at(a, n, out, s, kmn, kmx);
+}
+
+void p2_cdf(const double *a, size_t n, double *out) {
+    if (!a || !out || n == 0) return;
+    if (n == 1) {
+        if (a == out) {
+            double x = a[0];
+            out[0] = (x == x) ? 1.0 : 0.0;
+        } else {
+            out[0] = (a[0] == a[0]) ? 1.0 : 0.0;
+        }
+        return;
+    }
+    if (n >= 2) {
+        /* 先用上一批的网格描述快速验证一遍，命中即省掉采样探测 */
+        if (p2_cdf_grid_hint(a, n, out)) return;
+        /* 按服务端评分值的常见刻度依次尝试：整数、1..3 位小数。
+         * 小值域走栈表（零堆），否则走堆表（<= 输入的两成）。 */
+        static const int cand[] = {0, 1, 2, 3, 6};
+        for (unsigned ci = 0; ci < sizeof(cand) / sizeof(cand[0]); ci++)
+            if (p2_cdf_grid_stack(a, n, out, cand[ci])) return;
+        /* 网格路径先计数后写回、逐点读 a[i] 再写 out[i]，A 与 OUT 重叠也安全 */
+        for (unsigned ci = 0; ci < sizeof(cand) / sizeof(cand[0]); ci++)
+            if (p2_cdf_grid_fused(a, n, out, cand[ci])) return;
+    }
+    if (a == out) {
+        /* 一般路径把 OUT 当排序现场、要求 A 只读；原地且不是网格时退回
+         * 逐点比较（服务端热路径始终用两缓冲，不会走到这里）。 */
+        for (size_t i = 0; i < n; i++) {
+            size_t c = 0;
+            for (size_t j = 0; j < n; j++) if (a[j] <= a[i]) c++;
+            out[i] = (double)c / (double)n;
+        }
+        return;
+    }
+    /* 全量预扫：收集 min/max，判断是否整数网格（NaN 一律走一般路径）。
+     * “整数值”用 (int64)x == x 判（|x| <= 2^52 时无溢出），比 floor 便宜。 */
+    double mnv = a[0], mxv = a[0];
+    int grid = 1, has_nan = 0;
+    for (size_t i = 0; i < n; i++) {
+        double x = a[i];
+        if (x != x) { has_nan = 1; continue; }
+        if (x < mnv) mnv = x;
+        if (x > mxv) mxv = x;
+        if (grid) {
+            if (!(x >= -4503599627370496.0 && x <= 4503599627370496.0)) grid = 0;
+            else if ((double)(int64_t)x != x) grid = 0;
+        }
+    }
+    if (!has_nan && grid && a != out) {
+        int64_t mn = (int64_t)mnv, mx = (int64_t)mxv;
+        double K = (double)mx - (double)mn + 1.0;
+        if (K > 0.0 && K <= 0.4 * (double)n)
+            if (p2_cdf_grid_fused(a, n, out, 0)) return;
+    }
+    p2_cdf_general(a, n, out);
 }
 
 void p2_bucketize(const double *a, size_t n, const double *edges, size_t ne, int *out) {
