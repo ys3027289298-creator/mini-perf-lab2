@@ -2,6 +2,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <limits.h>
+
+#if defined(__x86_64__) || defined(__i386__)
+#  include <immintrin.h>
+#  define P2_X86_SIMD 1
+#endif
 
 static int cmp_d(const void *a, const void *b) {
     double x = *(const double *)a, y = *(const double *)b;
@@ -76,7 +82,54 @@ long p2_sum_int(const int *a, size_t n) {
     return s;
 }
 
+/* 最小值：单遍 O(n) 扫描。
+ *
+ * 旧实现是“整份拷贝 + qsort + 取 c[0]”，复杂度 O(n log n)，还额外拿一份
+ * n*4 字节堆；5000 个数 ~80 µs，1e7 个数 ~375 ms。最小值只需要每个元素
+ * 和当前候选比一次，没有排序的必要。
+ *
+ * 主体是 AVX2 32 路归约（每路一条 vpminsd 有符号依赖链，四路并行隐藏延迟），
+ * 尾部不足 32 个的用标量。取的是数值本身而不是下标，所以并列时谁先谁后
+ * 不影响结果；空输入沿用旧约定返回 0。全程零堆分配、常数内存。
+ *
+ * 没有 AVX2 时退化成同一套标量扫描，结果完全一致。 */
+#ifdef P2_X86_SIMD
+/* AVX2 32 路最小值归约；只在 __builtin_cpu_supports("avx2") 为真时调用。 */
+__attribute__((target("avx2")))
+static int min_avx2(const int *a, size_t n) {
+    size_t i = 0;
+    __m256i v0, v1, v2, v3;
+    v0 = v1 = v2 = v3 = _mm256_set1_epi32(INT_MAX);
+    for (; i + 32 <= n; i += 32) {
+        v0 = _mm256_min_epi32(v0, _mm256_loadu_si256((const __m256i *)(a + i)));
+        v1 = _mm256_min_epi32(v1, _mm256_loadu_si256((const __m256i *)(a + i + 8)));
+        v2 = _mm256_min_epi32(v2, _mm256_loadu_si256((const __m256i *)(a + i + 16)));
+        v3 = _mm256_min_epi32(v3, _mm256_loadu_si256((const __m256i *)(a + i + 24)));
+    }
+    v0 = _mm256_min_epi32(v0, v1);
+    v2 = _mm256_min_epi32(v2, v3);
+    v0 = _mm256_min_epi32(v0, v2);
+    int v[8];
+    _mm256_storeu_si256((__m256i *)v, v0);
+    int m = v[0];
+    for (int k = 1; k < 8; k++) if (v[k] < m) m = v[k];
+    for (; i < n; i++) if (a[i] < m) m = a[i];
+    return m;
+}
+#endif
+
 long p2_min_int(const int *a, size_t n) {
+    if (!n) return 0;
+#ifdef P2_X86_SIMD
+    if (__builtin_cpu_supports("avx2")) return min_avx2(a, n);
+#endif
+    int m = a[0];
+    for (size_t i = 1; i < n; i++) if (a[i] < m) m = a[i];
+    return m;
+}
+
+/* 旧实现，原样保留作参照：整份拷贝 + qsort 再取首元。 */
+long p2_min_int_ref(const int *a, size_t n) {
     if (!n) return 0;
     int *c = (int *)malloc(n * sizeof(int));
     if (!c) return 0;

@@ -10,6 +10,8 @@ double p2_mode(const int *a, size_t n);
 
 long   p2_sum_int(const int *a, size_t n);
 long   p2_min_int(const int *a, size_t n);
+/* 旧实现（整份拷贝 + qsort），仅作正确性/加速比对照，不用于生产路径。 */
+long   p2_min_int_ref(const int *a, size_t n);
 long   p2_max_int(const int *a, size_t n);
 size_t p2_count_eq(const int *a, size_t n, int v);
 size_t p2_count_range(const int *a, size_t n, int lo, int hi);
