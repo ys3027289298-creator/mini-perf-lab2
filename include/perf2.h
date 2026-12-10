@@ -19,7 +19,13 @@ void   p2_prefix_sum(const double *a, size_t n, double *out);
 void   p2_moving_avg(const double *a, size_t n, size_t w, double *out);
 double p2_corr(const double *x, const double *y, size_t n);
 
+/* 分组计数：O(n) 期望时间（开放寻址哈希），返回实际组数 m。
+ * 输出按键的首次出现顺序写入 uniq[0..m)、counts[0..m)，m <= n。
+ * _cap 变体额外接受输出容量 cap：cap < m 时返回 0 且不写任何部分结果。 */
 size_t p2_group_count(const int *keys, size_t n, int *uniq, size_t *counts);
+size_t p2_group_count_cap(const int *keys, size_t n, int *uniq, size_t *counts, size_t cap);
+/* 旧的 O(n·m) 逐组线性扫描实现，保留作正确性/加速比对照。 */
+size_t p2_group_count_slow(const int *keys, size_t n, int *uniq, size_t *counts);
 double p2_group_mean(const int *keys, const double *vals, size_t n, int *uniq, double *means);
 size_t p2_top_freq(const int *a, size_t n, int *vals, size_t *freqs, size_t k);
 double p2_entropy(const int *a, size_t n);

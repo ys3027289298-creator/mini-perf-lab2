@@ -1,6 +1,8 @@
 #include "perf2.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
+#include <alloca.h>
 #include <math.h>
 
 static int cmp_d(const void *a, const void *b) {
@@ -159,7 +161,7 @@ double p2_corr(const double *x, const double *y, size_t n) {
     return sxy / sqrt(sxx * syy);
 }
 
-size_t p2_group_count(const int *keys, size_t n, int *uniq, size_t *counts) {
+size_t p2_group_count_slow(const int *keys, size_t n, int *uniq, size_t *counts) {
     size_t m = 0;
     for (size_t i = 0; i < n; i++) {
         size_t f = m;
@@ -168,6 +170,156 @@ size_t p2_group_count(const int *keys, size_t n, int *uniq, size_t *counts) {
         else counts[f]++;
     }
     return m;
+}
+
+/* 哈希：整数键乘奇数常量再取若干位，避免小键/等差键在 2 的幂掩码下聚簇。 */
+static inline size_t gc_hash(int k, size_t mask) {
+    uint32_t x = (uint32_t)k;
+    x *= 2654435761u;
+    x ^= x >> 16;
+    return (size_t)x & mask;
+}
+
+/* 槽表：存组 id+1。小表用 uint16（最多 65534 组），组数更大的退到 uint32。
+ * id 直接下标调用方给的 uniq/counts（即输出数组），内核自己只占槽表。
+ * 装载率 3/4、翻倍扩容；组按首次出现顺序排列。
+ * cap 是输出容量，必须 >= m；不足时返回 0 且不留部分结果。 */
+
+/* 32 位 id 版本：任意组数。栈表放得下（<= 16K 槽）时不申请堆。 */
+#define GC_STACK_SLOTS 16384u
+static size_t gc_run32(const int *keys, size_t n, int *uniq, size_t *counts,
+                       size_t cap, uint32_t *slot, size_t slots, int on_heap) {
+    size_t mask = slots - 1, ng = 0;
+    for (size_t i = 0; i < n; i++) {
+        int k = keys[i];
+        size_t p = gc_hash(k, mask);
+        uint32_t id = slot[p];
+        while (id && uniq[id - 1] != k) { p = (p + 1) & mask; id = slot[p]; }
+        if (id) { counts[id - 1]++; continue; }
+        if (ng == cap) { if (on_heap) free(slot); return 0; }
+        if ((ng + 1) * 4 >= slots * 3) {            /* 装载率到 3/4：扩槽到 2 倍 */
+            size_t nslots = slots << 1;
+            uint32_t *ns;
+            if (nslots <= GC_STACK_SLOTS) {
+                ns = (uint32_t *)alloca(nslots * sizeof(uint32_t));
+                if (!ns) { if (on_heap) free(slot); return 0; }
+                memset(ns, 0, nslots * sizeof(uint32_t));
+            } else {
+                ns = (uint32_t *)calloc(nslots, sizeof(uint32_t));
+                if (!ns) { if (on_heap) free(slot); return 0; }
+            }
+            size_t nmask = nslots - 1;
+            for (size_t g = 0; g < ng; g++) {
+                size_t q = gc_hash(uniq[g], nmask);
+                while (ns[q]) q = (q + 1) & nmask;
+                ns[q] = (uint32_t)(g + 1);
+            }
+            if (on_heap) free(slot);
+            slot = ns;
+            on_heap = (nslots > GC_STACK_SLOTS);
+            slots = nslots;
+            mask = nmask;
+            p = gc_hash(k, mask);
+            while (slot[p]) p = (p + 1) & mask;
+        }
+        id = (uint32_t)(++ng);
+        slot[p] = id;
+        uniq[ng - 1] = k;
+        counts[ng - 1] = 1;
+    }
+    if (on_heap) free(slot);
+    return ng;
+}
+
+/* 16 位 id 版本：组数 <= 65533 且表足够小时走这条，表小、cache 友好。 */
+#define GC_U16_EMPTY 0xFFFFu
+static size_t gc_run16(const int *keys, size_t n, int *uniq, size_t *counts,
+                       size_t cap, uint16_t *t, size_t tcap, int on_heap) {
+    memset(t, 0xFF, tcap * sizeof(uint16_t));
+    size_t mask = tcap - 1, ng = 0;
+    int failed = 0;
+    for (size_t i = 0; i < n; i++) {
+        int k = keys[i];
+        size_t p = gc_hash(k, mask);
+        uint16_t id = t[p];
+        while (id != GC_U16_EMPTY && uniq[id] != k) { p = (p + 1) & mask; id = t[p]; }
+        if (id != GC_U16_EMPTY) { counts[id]++; continue; }
+        if (ng == cap || ng >= 65534 || (ng + 1) * 4 >= tcap * 3) { failed = 1; break; }
+        t[p] = (uint16_t)ng;
+        uniq[ng] = k;
+        counts[ng] = 1;
+        ng++;
+    }
+    if (on_heap) free(t);
+    return failed ? 0 : ng;
+}
+
+/* 用确定性的小样本估组数，把表一次建够；估计只影响性能、不影响结果。 */
+static size_t gc_estimate(const int *keys, size_t n, size_t cap) {
+    size_t samp = n < 16 ? n : 16;
+    uint32_t rnd = 2463534242u ^ (uint32_t)n;
+    int keysamp[16];
+    size_t distinct = 0;
+    for (size_t j = 0; j < samp; j++) {
+        rnd ^= rnd << 13; rnd ^= rnd >> 17; rnd ^= rnd << 5;
+        int k = keys[(size_t)(rnd % (uint32_t)n)];
+        size_t t = 0;
+        while (t < distinct && keysamp[t] != k) t++;
+        if (t == distinct) keysamp[distinct++] = k;
+    }
+    size_t est = distinct ? (distinct * n + samp - 1) / samp : 1;
+    if (est > cap) est = cap;
+    return est ? est : 1;
+}
+
+size_t p2_group_count_cap(const int *keys, size_t n, int *uniq, size_t *counts, size_t cap) {
+    if (n == 0 || cap == 0) return 0;
+    size_t est = gc_estimate(keys, n, cap);
+
+    /* 组数上限 65533 且估计的表不大时走 uint16 槽表：2 字节/槽，装载率 3/4。
+     * 表上限 65536 槽 = 128 KiB；超过就退回 32 位版本。 */
+    if (cap <= 65533) {
+        size_t tcap = 128;
+        while (tcap * 3 < est * 4 && tcap < 65536) tcap <<= 1;   /* 3/4 装载 */
+        if (tcap <= 65536) {
+            uint16_t *t = (tcap <= GC_STACK_SLOTS)
+                ? (uint16_t *)alloca(tcap * sizeof(uint16_t))
+                : (uint16_t *)malloc(tcap * sizeof(uint16_t));
+            if (!t) return 0;
+            size_t got = gc_run16(keys, n, uniq, counts, cap, t, tcap, tcap > GC_STACK_SLOTS);
+            if (got) return got;
+            /* 估小了：按 4 倍重新走 16 位路径（仍在组数上限内） */
+            tcap = 256;
+            while (tcap * 3 < (cap < 65533 ? cap : 65533) * 4 && tcap < 65536) tcap <<= 1;
+            t = (tcap <= GC_STACK_SLOTS)
+                ? (uint16_t *)alloca(tcap * sizeof(uint16_t))
+                : (uint16_t *)malloc(tcap * sizeof(uint16_t));
+            if (!t) return 0;
+            got = gc_run16(keys, n, uniq, counts, cap, t, tcap, tcap > GC_STACK_SLOTS);
+            if (got) return got;
+        }
+    }
+
+    /* 32 位槽表：放得下就放栈上（完全不占堆），否则堆上按需扩容。 */
+    size_t slots = 64;
+    while (slots < est * 4 / 3 && slots < GC_STACK_SLOTS) slots <<= 1;   /* 3/4 装载 */
+    uint32_t *slot;
+    int on_heap;
+    if (slots <= GC_STACK_SLOTS) {
+        slot = (uint32_t *)alloca(slots * sizeof(uint32_t));
+        if (!slot) return 0;
+        memset(slot, 0, slots * sizeof(uint32_t));
+        on_heap = 0;
+    } else {
+        slot = (uint32_t *)calloc(slots, sizeof(uint32_t));
+        if (!slot) return 0;
+        on_heap = 1;
+    }
+    return gc_run32(keys, n, uniq, counts, cap, slot, slots, on_heap);
+}
+
+size_t p2_group_count(const int *keys, size_t n, int *uniq, size_t *counts) {
+    return p2_group_count_cap(keys, n, uniq, counts, n);
 }
 
 double p2_group_mean(const int *keys, const double *vals, size_t n, int *uniq, double *means) {
