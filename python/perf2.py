@@ -59,6 +59,10 @@ def median(xs): return _LIB.p2_median(_d(xs), len(xs))
 def percentile(xs, q): return _LIB.p2_percentile(_d(xs), len(xs), q)
 def mode(xs): return _LIB.p2_mode(_i(xs), len(xs))
 def total(xs): return _LIB.p2_sum_int(_i(xs), len(xs))
+def max_int(xs):
+    # 整批只过两次封送：数组一次性进 C，最大值标量返回；逐元素不跨界
+    a = xs if isinstance(xs, ctypes.Array) else _i(xs)
+    return _LIB.p2_max_int(a, len(a))
 def hist(xs, nbins, lo, hi):
     out = (ctypes.c_int * nbins)()
     _LIB.p2_histogram(_i(xs), len(xs), out, nbins, lo, hi)

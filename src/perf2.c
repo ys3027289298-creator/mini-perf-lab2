@@ -87,15 +87,13 @@ long p2_min_int(const int *a, size_t n) {
     return r;
 }
 
+/* 最大值：单趟线性扫描，与逐个比较等价；不拷贝、不排序、零堆分配 */
 long p2_max_int(const int *a, size_t n) {
     if (!n) return 0;
-    int *c = (int *)malloc(n * sizeof(int));
-    if (!c) return 0;
-    memcpy(c, a, n * sizeof(int));
-    qsort(c, n, sizeof(int), cmp_i);
-    long r = c[n - 1];
-    free(c);
-    return r;
+    int m = a[0];
+    for (size_t i = 1; i < n; i++)
+        if (a[i] > m) m = a[i];
+    return (long)m;
 }
 
 size_t p2_count_eq(const int *a, size_t n, int v) {

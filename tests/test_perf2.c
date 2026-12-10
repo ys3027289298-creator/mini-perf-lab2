@@ -14,6 +14,14 @@ int main(void) {
     printf("mode %.0f (expect 3 or 5)\n", p2_mode(iv, 10));
     printf("sum %ld (expect 39)\n", p2_sum_int(iv, 10));
     printf("min %ld max %ld\n", p2_min_int(iv, 10), p2_max_int(iv, 10));
+    /* 最大值：与逐个比较一致 / 全相同返回该值 / 空数组返回 0 / 含负数 */
+    int eq[4] = {9, 9, 9, 9};
+    int ng[4] = {-7, -2, -9, -3};
+    printf("max checks: %s\n",
+           (p2_max_int(iv, 10) == 9 &&
+            p2_max_int(eq, 4) == 9 &&
+            p2_max_int(ng, 4) == -2 &&
+            p2_max_int(NULL, 0) == 0) ? "PASS" : "FAIL");
     printf("count_eq 3 -> %zu (expect 2)\n", p2_count_eq(iv, 10, 3));
     printf("count_range 3..5 -> %zu\n", p2_count_range(iv, 10, 3, 5));
     int bins[5];
