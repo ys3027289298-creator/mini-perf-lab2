@@ -44,6 +44,7 @@ double p2_p99(const double *a, size_t n);
 double p2_iqr(const double *a, size_t n);
 double p2_range_span(const double *a, size_t n);
 double p2_coef_var(const double *a, size_t n);
+double p2_coef_var_ex(const double *a, size_t n, double *out_mean, double *out_std);
 double p2_gini(const double *a, size_t n);
 
 /* ---- 第二批：滑动窗口 ---- */

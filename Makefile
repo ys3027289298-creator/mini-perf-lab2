@@ -25,6 +25,13 @@ build/$(MODE)/test_perf2: tests/test_perf2.c build/$(MODE)/perf2.o | build/$(MOD
 
 test: all
 	./build/$(MODE)/test_perf2
+	python3 tests/test_cv.py
+
+cv-check: all
+	python3 tests/test_cv.py
+
+cv-pipeline: all
+	python3 python/cv_pipeline.py
 
 bench: all
 	python3 bench/bench.py
@@ -34,4 +41,4 @@ clean:
 
 -include $(wildcard build/*/*.d)
 
-.PHONY: all test bench clean
+.PHONY: all test cv-check cv-pipeline bench clean

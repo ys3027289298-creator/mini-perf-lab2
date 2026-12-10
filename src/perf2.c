@@ -12,6 +12,32 @@ static int cmp_i(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
+/* 成对求和累加器：槽 k 缓存 2^k 个元素的块和，新值按二进制进位与等权块合并，
+ * 结合顺序等价递归 pairwise summation，舍入误差 O(eps*log n)（朴素顺序累加
+ * 为 O(eps*n)）。只用 64 个栈槽、零堆分配，64 槽足够 2^64 个元素。 */
+typedef struct {
+    double lv[64];
+    unsigned long cnt;
+} p2_pair_sum;
+
+static void p2_pair_add(p2_pair_sum *s, double v) {
+    unsigned long c = s->cnt;
+    int k = 0;
+    while (c & (1UL << k)) {   /* 该规模已有块：合并后进位 */
+        v = s->lv[k] + v;
+        k++;
+    }
+    s->lv[k] = v;
+    s->cnt = c + 1;
+}
+
+static double p2_pair_total(const p2_pair_sum *s) {
+    double total = 0.0;
+    for (int k = 0; k < 64; k++)
+        if (s->cnt & (1UL << k)) total += s->lv[k];
+    return total;
+}
+
 double p2_mean(const double *a, size_t n) {
     double s = 0;
     for (size_t i = 0; i < n; i++) s += a[i];
@@ -336,10 +362,51 @@ double p2_range_span(const double *a, size_t n) {
     return hi - lo;
 }
 
+/* 离散系数（变异系数）CV = 样本标准差 s(n-1) / |均值|。
+ * 两遍扫描 O(n)：第一遍成对求和得均值并求 min/max，第二遍累加离差平方；
+ * 不再像旧实现那样每个点重算一次均值（旧版 O(n^2)，n=5000 约 11 ms）。
+ * 性质：
+ *  - 整体缩放 k 时 s 与 |mean| 同乘 |k|，数学上 CV 不变，浮点漂移在 ulp 量级；
+ *  - 所有元素位级相同（包括 0.1 这类不能精确表示的同一常量）时严格返回 0，
+ *    避免成对求和的均值抖动把“全相同”算成 1e-15 的假离散；
+ *  - 分母取 fabs(mean)，负数与正数混合（均值可能为负）时结果恒非负；
+ *  - 均值恰为 0 时 CV 无定义，沿用本仓库旧约定返回 0；n<2 返回 0。
+ * out_mean/out_std 非空时回写均值与样本标准差，供管道落库复用同一次扫描。 */
+double p2_coef_var_ex(const double *a, size_t n, double *out_mean, double *out_std) {
+    if (out_mean) *out_mean = 0.0;
+    if (out_std) *out_std = 0.0;
+    if (n < 2) return 0.0;
+
+    double lo = a[0], hi = a[0];
+    p2_pair_sum sx = {0};
+    for (size_t i = 0; i < n; i++) {
+        double v = a[i];
+        p2_pair_add(&sx, v);
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+    double mean = p2_pair_total(&sx) / (double)n;
+    if (out_mean) *out_mean = mean;
+
+    /* 全相同的数：按定义离散系数就是 0，必须严格为 0 而不是浮点噪声。 */
+    if (lo == hi) return 0.0;
+    /* 均值为 0（例如正负对称）时比值无定义，按仓库既有约定给 0。 */
+    if (mean == 0.0) return 0.0;
+
+    p2_pair_sum ss = {0};
+    for (size_t i = 0; i < n; i++) {
+        double d = a[i] - mean;
+        p2_pair_add(&ss, d * d);
+    }
+    double var = p2_pair_total(&ss) / (double)(n - 1);
+    if (var < 0.0) var = 0.0;   /* 理论上不会发生，防御浮点符号 */
+    double sd = sqrt(var);
+    if (out_std) *out_std = sd;
+    return sd / fabs(mean);
+}
+
 double p2_coef_var(const double *a, size_t n) {
-    double m = p2_mean(a, n);
-    if (m == 0) return 0.0;
-    return sqrt(p2_variance(a, n)) / fabs(m);
+    return p2_coef_var_ex(a, n, NULL, NULL);
 }
 
 double p2_gini(const double *a, size_t n) {
