@@ -104,10 +104,20 @@ size_t p2_count_eq(const int *a, size_t n, int v) {
     return c;
 }
 
+/* 区间计数：两端都闭，空区间（lo > hi）返回零；无分支内循环，不在堆上分配 */
 size_t p2_count_range(const int *a, size_t n, int lo, int hi) {
+    if (lo > hi) return 0;
     size_t c = 0;
-    for (size_t i = 0; i < n; i++) if (a[i] >= lo && a[i] <= hi) c++;
+    for (size_t i = 0; i < n; i++) c += (size_t)((a[i] >= lo) & (a[i] <= hi));
     return c;
+}
+
+/* 整批区间计数：查询数组进、结果数组出，一批只过两次边界 */
+void p2_count_range_batch(const int *a, size_t n,
+                          const int *los, const int *his, size_t q,
+                          size_t *out) {
+    for (size_t j = 0; j < q; j++)
+        out[j] = p2_count_range(a, n, los[j], his[j]);
 }
 
 /* 直方图：每落一个点都从头数一次 lo/hi */

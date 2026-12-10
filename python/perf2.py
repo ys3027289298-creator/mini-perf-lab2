@@ -34,6 +34,8 @@ _LIB.p2_count_eq.argtypes = [_I, _SZ, ctypes.c_int]
 _LIB.p2_count_eq.restype = _SZ
 _LIB.p2_count_range.argtypes = [_I, _SZ, ctypes.c_int, ctypes.c_int]
 _LIB.p2_count_range.restype = _SZ
+_LIB.p2_count_range_batch.argtypes = [_I, _SZ, _I, _I, _SZ, ctypes.POINTER(_SZ)]
+_LIB.p2_count_range_batch.restype = None
 _LIB.p2_histogram.argtypes = [_I, _SZ, _I, _SZ, ctypes.c_int, ctypes.c_int]
 _LIB.p2_histogram.restype = None
 _LIB.p2_prefix_sum.argtypes = [_D, _SZ, _D]
@@ -73,3 +75,36 @@ def moving(xs, w):
     return list(out)
 def corr(x, y): return _LIB.p2_corr(_d(x), _d(y), len(x))
 def entropy(xs): return _LIB.p2_entropy(_i(xs), len(xs))
+
+
+def count_range(xs, lo, hi):
+    """慢路径对照：每次调用都把整批数据重新过一遍封送。"""
+    return _LIB.p2_count_range(_i(xs), len(xs), lo, hi)
+
+
+class RangeCounter:
+    """区间计数器：数据建表时封送一次后驻留 native，之后查询零数据封送。
+
+    区间两端都闭；空区间（lo > hi）返回零。C 侧不在堆上分配，
+    整批查询的额外堆占用只有查询数组和结果数组（每查 16 字节）。
+    """
+
+    __slots__ = ("_buf", "_n")
+
+    def __init__(self, xs):
+        self._buf = _i(xs)  # 数据唯一一次封送
+        self._n = len(xs)
+
+    def count(self, lo, hi):
+        if lo > hi:
+            return 0
+        return _LIB.p2_count_range(self._buf, self._n, lo, hi)
+
+    def count_many(self, pairs):
+        """整批区间 [(lo, hi), ...]：查询进、结果出，一批共两次封送。"""
+        q = len(pairs)
+        los = (ctypes.c_int * q)(*(p[0] for p in pairs))
+        his = (ctypes.c_int * q)(*(p[1] for p in pairs))
+        out = (_SZ * q)()
+        _LIB.p2_count_range_batch(self._buf, self._n, los, his, q, out)
+        return list(out)

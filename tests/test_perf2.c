@@ -15,7 +15,18 @@ int main(void) {
     printf("sum %ld (expect 39)\n", p2_sum_int(iv, 10));
     printf("min %ld max %ld\n", p2_min_int(iv, 10), p2_max_int(iv, 10));
     printf("count_eq 3 -> %zu (expect 2)\n", p2_count_eq(iv, 10, 3));
-    printf("count_range 3..5 -> %zu\n", p2_count_range(iv, 10, 3, 5));
+    printf("count_range 3..5 -> %zu (expect 5)\n", p2_count_range(iv, 10, 3, 5));
+    printf("count_range 9..2 (空区间) -> %zu (expect 0)\n", p2_count_range(iv, 10, 9, 2));
+    {
+        int los[4] = {3, 5, 9, 4};
+        int his[4] = {5, 5, 2, 4};
+        size_t oc[4] = {0, 0, 0, 0};
+        p2_count_range_batch(iv, 10, los, his, 4, oc);
+        printf("batch 3..5 5..5 9..2 4..4 -> %zu %zu %zu %zu (expect 5 2 0 1)\n",
+               oc[0], oc[1], oc[2], oc[3]);
+        p2_count_range_batch(iv, 10, los, his, 0, oc); /* 空批不应触碰 out */
+        printf("batch q=0 -> %zu (expect 1, 未动)\n", oc[3]);
+    }
     int bins[5];
     p2_histogram(iv, 10, bins, 5, 1, 9);
     printf("hist %d %d %d %d %d\n", bins[0], bins[1], bins[2], bins[3], bins[4]);

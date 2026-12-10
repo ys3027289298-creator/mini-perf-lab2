@@ -1,5 +1,5 @@
 CC ?= gcc
-BASE ?= -D_POSIX_C_SOURCE=200809L -std=c11 -Wall -Wextra -Iinclude -g -O2 -fPIC
+BASE ?= -D_POSIX_C_SOURCE=200809L -std=c11 -Wall -Wextra -Iinclude -g -O3 -fPIC
 MODE ?= plain
 ifeq ($(MODE),asan)
 SAN := -fsanitize=address,undefined -fno-omit-frame-pointer
@@ -29,9 +29,12 @@ test: all
 bench: all
 	python3 bench/bench.py
 
+bench-count: all
+	python3 bench/bench_count_range.py
+
 clean:
 	rm -rf build
 
 -include $(wildcard build/*/*.d)
 
-.PHONY: all test bench clean
+.PHONY: all test bench bench-count clean

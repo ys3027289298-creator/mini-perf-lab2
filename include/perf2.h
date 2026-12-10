@@ -13,6 +13,9 @@ long   p2_min_int(const int *a, size_t n);
 long   p2_max_int(const int *a, size_t n);
 size_t p2_count_eq(const int *a, size_t n, int v);
 size_t p2_count_range(const int *a, size_t n, int lo, int hi);
+void   p2_count_range_batch(const int *a, size_t n,
+                            const int *los, const int *his, size_t q,
+                            size_t *out);
 
 void   p2_histogram(const int *a, size_t n, int *bins, size_t nbins, int lo, int hi);
 void   p2_prefix_sum(const double *a, size_t n, double *out);
