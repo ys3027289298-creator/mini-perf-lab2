@@ -6,6 +6,10 @@ double p2_mean(const double *a, size_t n);
 double p2_variance(const double *a, size_t n);
 double p2_median(const double *a, size_t n);
 double p2_percentile(const double *a, size_t n, double q);
+double p2_percentile_ref(const double *a, size_t n, double q);
+int    p2_percentiles(const double *a, size_t n, const double *qs, size_t m, double *out);
+int    p2_quartiles(const double *a, size_t n,
+                    double *p25, double *p50, double *p75, double *p90, double *iqr);
 double p2_mode(const int *a, size_t n);
 
 long   p2_sum_int(const int *a, size_t n);
