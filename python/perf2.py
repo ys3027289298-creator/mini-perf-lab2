@@ -1,7 +1,14 @@
 # -*- coding: utf-8 -*-
-"""ctypes 绑定。"""
+"""ctypes 绑定。
+
+数值数组优先走 numpy 零拷贝路径：只把底层缓冲区指针和长度交给 C，
+整批数据只跨一次语言边界（返回值再跨一次），不做逐元素封送。
+传入普通 list 时由 numpy 一次性批量转换，同样没有 Python 元素级循环。
+"""
 import ctypes
 import os
+
+import numpy as np
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_HERE)
@@ -19,7 +26,7 @@ _I = ctypes.POINTER(ctypes.c_int)
 _SZ = ctypes.c_size_t
 _LG = ctypes.c_long
 
-for n in ("p2_mean", "p2_variance", "p2_median", "p2_entropy", "p2_skewness", "p2_zscore_max"):
+for n in ("p2_mean", "p2_variance", "p2_variance_ref", "p2_median", "p2_entropy", "p2_skewness", "p2_zscore_max"):
     getattr(_LIB, n).argtypes = [_D, _SZ]
     getattr(_LIB, n).restype = ctypes.c_double
 for n in ("p2_percentile",):
@@ -40,36 +47,87 @@ _LIB.p2_prefix_sum.argtypes = [_D, _SZ, _D]
 _LIB.p2_prefix_sum.restype = None
 _LIB.p2_moving_avg.argtypes = [_D, _SZ, _SZ, _D]
 _LIB.p2_moving_avg.restype = None
-_LIB.p2_corr.argtypes = [_D, _SZ and _D, _SZ]
 _LIB.p2_corr.argtypes = [_D, _D, _SZ]
 _LIB.p2_corr.restype = ctypes.c_double
+# entropy 收的是 int 数组，此前漏配 argtypes 会让 ctypes 按默认 int 处理而报错
+_LIB.p2_entropy.argtypes = [_I, _SZ]
+_LIB.p2_entropy.restype = ctypes.c_double
 
 
-def _d(seq):
-    return (ctypes.c_double * len(seq))(*seq)
+def _as_f64(seq):
+    """返回连续 float64 数组；已是该 dtype 的 numpy 数组时零拷贝。"""
+    return np.ascontiguousarray(seq, dtype=np.float64)
 
 
-def _i(seq):
-    return (ctypes.c_int * len(seq))(*seq)
+def _as_i32(seq):
+    return np.ascontiguousarray(seq, dtype=np.int32)
 
 
-def mean(xs): return _LIB.p2_mean(_d(xs), len(xs))
-def variance(xs): return _LIB.p2_variance(_d(xs), len(xs))
-def median(xs): return _LIB.p2_median(_d(xs), len(xs))
-def percentile(xs, q): return _LIB.p2_percentile(_d(xs), len(xs), q)
-def mode(xs): return _LIB.p2_mode(_i(xs), len(xs))
-def total(xs): return _LIB.p2_sum_int(_i(xs), len(xs))
+def _dptr(a):
+    return a.ctypes.data_as(_D)
+
+
+def _iptr(a):
+    return a.ctypes.data_as(_I)
+
+
+def mean(xs):
+    a = _as_f64(xs)
+    return _LIB.p2_mean(_dptr(a), a.size)
+
+
+def variance(xs):
+    # 一次批量指针封送进入 C，结果随返回值带回：整批只跨两次边界
+    a = _as_f64(xs)
+    return _LIB.p2_variance(_dptr(a), a.size)
+
+
+def median(xs):
+    a = _as_f64(xs)
+    return _LIB.p2_median(_dptr(a), a.size)
+
+
+def percentile(xs, q):
+    a = _as_f64(xs)
+    return _LIB.p2_percentile(_dptr(a), a.size, q)
+
+
+def mode(xs):
+    a = _as_i32(xs)
+    return _LIB.p2_mode(_iptr(a), a.size)
+
+
+def total(xs):
+    a = _as_i32(xs)
+    return _LIB.p2_sum_int(_iptr(a), a.size)
+
+
 def hist(xs, nbins, lo, hi):
-    out = (ctypes.c_int * nbins)()
-    _LIB.p2_histogram(_i(xs), len(xs), out, nbins, lo, hi)
-    return list(out)
+    a = _as_i32(xs)
+    out = np.zeros(nbins, dtype=np.int32)
+    _LIB.p2_histogram(_iptr(a), a.size, _iptr(out), nbins, lo, hi)
+    return out.tolist()
+
+
 def prefix(xs):
-    out = (ctypes.c_double * len(xs))()
-    _LIB.p2_prefix_sum(_d(xs), len(xs), out)
-    return list(out)
+    a = _as_f64(xs)
+    out = np.zeros(a.size, dtype=np.float64)
+    _LIB.p2_prefix_sum(_dptr(a), a.size, _dptr(out))
+    return out
+
+
 def moving(xs, w):
-    out = (ctypes.c_double * len(xs))()
-    _LIB.p2_moving_avg(_d(xs), len(xs), w, out)
-    return list(out)
-def corr(x, y): return _LIB.p2_corr(_d(x), _d(y), len(x))
-def entropy(xs): return _LIB.p2_entropy(_i(xs), len(xs))
+    a = _as_f64(xs)
+    out = np.zeros(a.size, dtype=np.float64)
+    _LIB.p2_moving_avg(_dptr(a), a.size, w, _dptr(out))
+    return out
+
+
+def corr(x, y):
+    xa, ya = _as_f64(x), _as_f64(y)
+    return _LIB.p2_corr(_dptr(xa), _dptr(ya), xa.size)
+
+
+def entropy(xs):
+    a = _as_i32(xs)
+    return _LIB.p2_entropy(_iptr(a), a.size)

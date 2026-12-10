@@ -18,16 +18,61 @@ double p2_mean(const double *a, size_t n) {
     return n ? s / (double)n : 0.0;
 }
 
-/* 方差：每算一个点都重新求一次均值 */
-double p2_variance(const double *a, size_t n) {
-    if (n < 2) return 0.0;
-    double s = 0;
+/*
+ * 方差（样本方差，除以 n-1）：两遍法 O(n)，原地计算不申请堆内存。
+ *
+ * 正常路径全程 double，与朴素 double 两遍法逐位一致；一旦任一遍的
+ * double 累加溢出（含一个接近 double 上限的极大值、但真实方差仍可
+ * 表示时），退回 variance_wide 的 long double 重算，避免中间平方项
+ * 溢出成 inf。所有元素相等时直接返回 +0.0，绕开大数下 (x-mean) 的
+ * 舍入噪声。
+ */
+/* double 路径溢出时的兜底：全程 long double，中间平方项不再溢出。 */
+static double variance_wide(const double *a, size_t n) {
+    long double sum = 0.0L;
+    for (size_t i = 0; i < n; i++) sum += (long double)a[i];
+    long double mean = sum / (long double)n;
+    long double s = 0.0L;
     for (size_t i = 0; i < n; i++) {
-        double m = p2_mean(a, n);
-        double d = a[i] - m;
+        long double d = (long double)a[i] - mean;
         s += d * d;
     }
-    return s / (double)(n - 1);
+    return (double)(s / (long double)(n - 1));
+}
+
+double p2_variance(const double *a, size_t n) {
+    if (n < 2) return 0.0;
+    double mn = a[0], mx = a[0], sum = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        sum += a[i];
+        if (a[i] < mn) mn = a[i];
+        if (a[i] > mx) mx = a[i];
+    }
+    if (mn == mx) return 0.0;          /* 全部相同：方差恒为 0 */
+    if (!isfinite(sum)) return variance_wide(a, n);
+
+    double mean = sum / (double)n;
+    double acc = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double d = a[i] - mean;
+        acc += d * d;
+        if (!isfinite(acc)) return variance_wide(a, n);
+    }
+    return acc / (double)(n - 1);
+}
+
+/* 独立的高精度参考实现（仅供测试/校验，不参与生产分支）。 */
+double p2_variance_ref(const double *a, size_t n) {
+    if (n < 2) return 0.0;
+    long double sum = 0.0L;
+    for (size_t i = 0; i < n; i++) sum += (long double)a[i];
+    long double mean = sum / (long double)n;
+    long double s = 0.0L;
+    for (size_t i = 0; i < n; i++) {
+        long double d = (long double)a[i] - mean;
+        s += d * d;
+    }
+    return (double)(s / (long double)(n - 1));
 }
 
 /* 中位数：整份拷贝再排 */

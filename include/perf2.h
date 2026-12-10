@@ -4,6 +4,7 @@
 
 double p2_mean(const double *a, size_t n);
 double p2_variance(const double *a, size_t n);
+double p2_variance_ref(const double *a, size_t n); /* 高精度参考，仅供测试 */
 double p2_median(const double *a, size_t n);
 double p2_percentile(const double *a, size_t n, double q);
 double p2_mode(const int *a, size_t n);
