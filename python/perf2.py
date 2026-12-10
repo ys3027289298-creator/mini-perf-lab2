@@ -44,6 +44,31 @@ _LIB.p2_corr.argtypes = [_D, _SZ and _D, _SZ]
 _LIB.p2_corr.argtypes = [_D, _D, _SZ]
 _LIB.p2_corr.restype = ctypes.c_double
 
+# 第二批模板的签名绑定（原缺失，未绑定时 ctypes 默认按 int/double 误解析）
+for n in ("p2_harmonic_mean", "p2_geometric_mean", "p2_median_abs_dev",
+          "p2_p10", "p2_p25", "p2_p75", "p2_p90", "p2_p99", "p2_iqr",
+          "p2_range_span", "p2_coef_var", "p2_gini"):
+    getattr(_LIB, n).argtypes = [_D, _SZ]
+    getattr(_LIB, n).restype = ctypes.c_double
+_LIB.p2_autocorr.argtypes = [_D, _SZ, _SZ]
+_LIB.p2_autocorr.restype = ctypes.c_double
+_LIB.p2_weighted_mean.argtypes = [_D, _D, _SZ]
+_LIB.p2_weighted_mean.restype = ctypes.c_double
+_LIB.p2_trimmed_mean.argtypes = [_D, _SZ, ctypes.c_double, ctypes.c_double]
+_LIB.p2_trimmed_mean.restype = ctypes.c_double
+_LIB.p2_winsorize.argtypes = [_D, _SZ, ctypes.c_double, _D]
+_LIB.p2_winsorize.restype = ctypes.c_double
+for n in ("p2_moving_max", "p2_moving_min", "p2_moving_std"):
+    getattr(_LIB, n).argtypes = [_D, _SZ, _SZ, _D]
+    getattr(_LIB, n).restype = None
+_LIB.p2_ewma.argtypes = [_D, _SZ, ctypes.c_double, _D]
+_LIB.p2_ewma.restype = None
+for n in ("p2_cummax", "p2_cdf", "p2_diff", "p2_standardize", "p2_rank_percentile"):
+    getattr(_LIB, n).argtypes = [_D, _SZ, _D]
+    getattr(_LIB, n).restype = None
+_LIB.p2_entropy.argtypes = [_I, _SZ]
+_LIB.p2_entropy.restype = ctypes.c_double
+
 
 def _d(seq):
     return (ctypes.c_double * len(seq))(*seq)
