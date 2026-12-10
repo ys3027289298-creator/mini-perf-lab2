@@ -135,12 +135,30 @@ void p2_prefix_sum(const double *a, size_t n, double *out) {
     }
 }
 
-/* 滑动均值：每个窗口重新求和 */
+/* 滑动均值：每个窗口重新求和（O(n*w)，基线/逐窗口相加的参照实现） */
 void p2_moving_avg(const double *a, size_t n, size_t w, double *out) {
     if (w == 0) return;
     for (size_t i = 0; i + w <= n; i++) {
         double s = 0;
         for (size_t j = 0; j < w; j++) s += a[i + j];
+        out[i] = s / (double)w;
+    }
+}
+
+/* 滑动均值快路径：增量和（O(n)，与 w 无关）。
+ * 首窗用与 p2_moving_avg 完全相同的从左到右累加建立初值；
+ * 之后每移一档：减去离开窗口的 a[i-1]，加上进入窗口的 a[i+w-1]。
+ * 不分配任何内存；w 只出现在首窗初始化与索引里，不产生 O(w) 重算。 */
+void p2_sliding_mean(const double *restrict a, size_t n, size_t w,
+                      double *restrict out) {
+    if (w == 0 || n < w) return;
+    size_t m = n - w + 1;
+    double s = 0.0;
+    for (size_t j = 0; j < w; j++) s += a[j];
+    out[0] = s / (double)w;
+    for (size_t i = 1; i < m; i++) {
+        s -= a[i - 1];
+        s += a[i + w - 1];
         out[i] = s / (double)w;
     }
 }

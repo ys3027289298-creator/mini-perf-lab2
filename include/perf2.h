@@ -17,6 +17,14 @@ size_t p2_count_range(const int *a, size_t n, int lo, int hi);
 void   p2_histogram(const int *a, size_t n, int *bins, size_t nbins, int lo, int hi);
 void   p2_prefix_sum(const double *a, size_t n, double *out);
 void   p2_moving_avg(const double *a, size_t n, size_t w, double *out);
+
+/* 滑动均值快路径：O(n) 增量和，与窗口大小 w 无关。
+ * out[i] = mean(a[i..i+w-1])，共 n-w+1 项；w==0 或 n<w 时不写 out。
+ * 函数内不做任何堆分配，除 out 外无额外内存（增量和只占一个 double）。
+ * 首窗按 p2_moving_avg 同样的从左到右顺序求和；整数输入（窗和 < 2^53）
+ * 时每个窗和都是精确整数，故结果与逐窗口重算逐位一致。
+ * 注意 out 不得与 a 别名（与 p2_moving_avg 相同的前提）。 */
+void   p2_sliding_mean(const double *a, size_t n, size_t w, double *out);
 double p2_corr(const double *x, const double *y, size_t n);
 
 size_t p2_group_count(const int *keys, size_t n, int *uniq, size_t *counts);
