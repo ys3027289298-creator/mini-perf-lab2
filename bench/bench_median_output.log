@@ -1,0 +1,62 @@
+== bench_median: p2_median 快速双秩选择 (min/median, us) ==
+   api=完整 C 入口(含工作副本)  kernel=原地选择内核(不含拷贝)
+
+--- n=5000 ---
+  mod1000  api min=     7.67 med=     8.00 | kernel min=     7.14 med=     7.19 | bit-exact OK
+  GATE 5k mod1000 api<=20us                           PASS  (min=7.67 us, limit=20 us)
+  GATE 5k mod1000 kernel<=20us                        PASS  (min=7.14 us, limit=20 us)
+  random   api min=     4.76 med=     5.15 | kernel min=     4.24 med=     4.42 | bit-exact OK
+  GATE 5k random api<=20us                            PASS  (min=4.76 us, limit=20 us)
+  GATE 5k random kernel<=20us                         PASS  (min=4.24 us, limit=20 us)
+  equal    api min=     2.54 med=     2.91 | kernel min=     2.01 med=     2.02 | bit-exact OK
+  GATE 5k equal api<=20us                             PASS  (min=2.54 us, limit=20 us)
+  GATE 5k equal kernel<=20us                          PASS  (min=2.01 us, limit=20 us)
+  GATE 5k all-equal api<=20us (点名项)             PASS  (min=2.54 us, limit=20 us)
+  sorted   api min=     5.35 med=     5.85 | kernel min=     4.84 med=     5.14 | bit-exact OK
+  GATE 5k sorted api<=20us                            PASS  (min=5.35 us, limit=20 us)
+  GATE 5k sorted kernel<=20us                         PASS  (min=4.84 us, limit=20 us)
+  reverse  api min=     3.62 med=     4.45 | kernel min=     3.11 med=     3.41 | bit-exact OK
+  GATE 5k reverse api<=20us                           PASS  (min=3.62 us, limit=20 us)
+  GATE 5k reverse kernel<=20us                        PASS  (min=3.11 us, limit=20 us)
+  binary   api min=     2.52 med=     2.85 | kernel min=     2.00 med=     2.01 | bit-exact OK
+  GATE 5k binary api<=20us                            PASS  (min=2.52 us, limit=20 us)
+  GATE 5k binary kernel<=20us                         PASS  (min=2.00 us, limit=20 us)
+
+--- n=50000 ---
+  mod1000  api min=    93.58 med=    95.54 | kernel min=    36.74 med=    36.94 | bit-exact OK
+  random   api min=    99.58 med=   102.48 | kernel min=   513.41 med=   553.86 | bit-exact OK
+  equal    api min=    94.12 med=    96.71 | kernel min=    19.88 med=    19.94 | bit-exact OK
+  sorted   api min=    94.88 med=    97.34 | kernel min=    76.11 med=    80.05 | -
+  reverse  api min=    95.97 med=    98.30 | kernel min=   109.48 med=   113.79 | -
+  binary   api min=   255.53 med=   282.51 | kernel min=   145.68 med=   174.53 | -
+
+--- n=100000 ---
+  mod1000  api min=   136.06 med=   138.34 | kernel min=   295.57 med=   333.84 | bit-exact OK
+  random   api min=   149.58 med=   153.48 | kernel min=   757.14 med=   813.45 | bit-exact OK
+  equal    api min=   139.87 med=   149.24 | kernel min=    40.35 med=    41.32 | bit-exact OK
+  sorted   api min=   136.65 med=   144.65 | kernel min=   136.88 med=   156.75 | -
+  reverse  api min=   136.01 med=   138.80 | kernel min=   210.53 med=   217.77 | -
+  binary   api min=   535.38 med=   567.93 | kernel min=   397.68 med=   414.48 | -
+
+--- n=1000000 ---
+  mod1000  api min=   910.47 med=   946.09 | kernel min=  2074.30 med=  2170.42 | bit-exact OK
+  random   api min=  1163.34 med=  1217.73 | kernel min=  8042.02 med=  8237.25 | bit-exact OK
+  equal    api min=   932.57 med=  1016.10 | kernel min=   397.78 med=   425.79 | bit-exact OK
+  sorted   api min=   888.41 med=   912.42 | kernel min=  1101.88 med=  1271.79 | -
+  reverse  api min=   900.15 med=   919.11 | kernel min=   991.08 med=  1104.12 | -
+  binary   api min=  4673.25 med=  4915.74 | kernel min=  3665.81 med=  3800.94 | -
+
+--- n=10000000 ---
+  mod1000  api min=  9217.59 med=  9784.39 | kernel min= 47402.10 med= 49545.83 | bit-exact OK
+  GATE 10M mod1000 p2_median(hybrid)<=20000us         PASS  (min=9217.59 us, limit=20000 us)
+  random   api min= 12052.78 med= 12771.85 | kernel min= 76273.63 med= 78301.17 | bit-exact OK
+  GATE 10M random p2_median(hybrid)<=20000us          PASS  (min=12052.78 us, limit=20000 us)
+  equal    api min= 49036.52 med= 55659.03 | kernel min=  4395.92 med=  5429.36 | bit-exact OK
+  sorted   api min=  9054.32 med=  9548.20 | kernel min= 16214.16 med= 17835.31 | -
+  reverse  api min=  9211.01 med=  9725.70 | kernel min= 16514.61 med= 17541.16 | -
+  binary   api min= 92629.41 med= 98524.01 | kernel min= 44994.25 med= 46519.81 | -
+
+ref qsort n=     5000 min=      231.15 us（对照）
+ref qsort n= 10000000 min=  1216792.64 us（对照）
+
+BENCH_MEDIAN_GATES ALL-PASS

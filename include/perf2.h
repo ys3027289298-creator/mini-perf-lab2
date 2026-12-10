@@ -4,7 +4,13 @@
 
 double p2_mean(const double *a, size_t n);
 double p2_variance(const double *a, size_t n);
+/* 中位数：快速双秩三路选择（内部一块 n double 工作副本，不改输入），
+ * 奇数取正中一个，偶数取中间两个的均值，与全排序约定逐位一致。 */
 double p2_median(const double *a, size_t n);
+/* 同上，但直接在调用方的可变缓冲上原地选择，零堆分配；缓冲会被重排。 */
+double p2_median_inplace(double *a, size_t n);
+/* 对照参考：整份拷贝 + 全量 qsort，供差分测试与基准对照。 */
+double p2_median_ref(const double *a, size_t n);
 double p2_percentile(const double *a, size_t n, double q);
 double p2_mode(const int *a, size_t n);
 

@@ -1,0 +1,49 @@
+test_median: 7738 checks, 0 failures
+[PASS] C 差分测试 test_median（上万次逐位对照）  test_median: 7738 checks, 0 failures
+HEAP_PROBE kind=mod1000 n=10000000 input_bytes=80000000 median=499.5 maxrss_kb=81276 rss_over_input=1.040
+HEAP_PROBE kind=all-equal n=10000000 input_bytes=80000000 median=42.5 maxrss_kb=158240 rss_over_input=2.025
+[PASS] 堆占用：mod/equal 两形态峰值 RSS 均 <= 输入 2.5 倍（输入 + 至多一块 <=n 工作缓冲，任务限工作区 2 倍输入）  ratios=[1.04, 2.025] worst=2.025
+[PASS] 固定用例 n=1  got=42.0 expect=42.0
+[PASS] 固定用例 n=2  got=1.5 expect=1.5
+[PASS] 固定用例 n=2  got=1.5 expect=1.5
+[PASS] 固定用例 n=3  got=2.0 expect=2.0
+[PASS] 固定用例 n=4  got=2.5 expect=2.5
+[PASS] 固定用例 n=5  got=3.0 expect=3.0
+[PASS] 固定用例 n=6  got=3.5 expect=3.5
+[PASS] 固定用例 n=4  got=-2.5 expect=-2.5
+[PASS] 固定用例 n=5  got=5.0 expect=5.0
+[PASS] 400 组随机奇偶长度（numpy 与 list 两条入参路径）逐位一致  400/400
+[PASS] array('d') 缓冲入参  got=2.5
+[PASS] ctypes double 数组入参  got=2.5
+[PASS] 整批两次封送：单次 median 恰好 1 次 C 调用（进/出各一次边界）  MEDIAN_FFI_CALLS=1
+[PASS] median 不修改调用方 numpy 数组  
+
+== n=5000 Python 端 perf2.median 时延（us, min/median, 预算 20） ==
+[PASS] 5k repo-mod1000 <= 20us  min=   9.44 med=  10.36
+[PASS] 5k random-float <= 20us  min=   7.82 med=   8.24
+[PASS] 5k all-equal <= 20us  min=   4.14 med=   4.46
+[PASS] 5k sorted <= 20us  min=   7.04 med=   7.60
+[PASS] 5k reverse <= 20us  min=   5.30 med=   5.87
+[PASS] 5k binary-dup <= 20us  min=   5.26 med=   5.63
+[PASS] 5k all-equal 原地缓冲入口 <= 20us（点名项）  min=   3.48 med=   5.78
+
+== 规模曲线（random-float, perf2.median, min/median） ==
+  n=     5000  min=       8.32 us  med=       8.71 us  线性外推 5k->n 预算=       20.0 us
+  n=    50000  min=     101.62 us  med=     105.66 us  线性外推 5k->n 预算=      200.0 us
+  n=   100000  min=     151.83 us  med=     163.50 us  线性外推 5k->n 预算=      400.0 us
+  n=  1000000  min=    1165.24 us  med=    1210.62 us  线性外推 5k->n 预算=     4000.0 us
+  n= 10000000  min=   11394.46 us  med=   11740.47 us  线性外推 5k->n 预算=    40000.0 us
+
+== n=10_000_000 硬指标（预算 20000 us = 20 ms） ==
+[PASS] 10M random-float 中位数 <= 20ms  min=  12.084 ms med=  12.872 ms
+  [info] 10M random-float inplace-dutch kernel min=  94.654 ms med=  95.819 ms
+[PASS] 10M repo-mod1000 中位数 <= 20ms  min=   9.179 ms med=   9.457 ms
+  [info] 10M repo-mod1000 inplace-dutch kernel min=  47.270 ms med=  48.231 ms
+  [info] 10M sorted       api min=   9.229 ms med=  10.803 ms
+  [info] 10M sorted       inplace-dutch kernel min=  15.487 ms med=  17.309 ms
+  [info] 10M all-equal    api min=  43.486 ms med=  46.994 ms
+  [info] 10M all-equal    inplace-dutch kernel min=   4.705 ms med=   6.072 ms
+[PASS] 10M 快速中位数 vs C 全排参考 逐位一致  fast=499834.50853080058 ref=499834.50853080058；单次 fast=13.28ms ref(qsort)=1257.84ms
+
+======================================================================
+ACCEPTANCE RESULT: ALL CRITERIA PASS
