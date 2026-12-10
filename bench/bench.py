@@ -18,6 +18,7 @@ def main():
     n = 5000
     xs = [float((i * 37) % 1000) for i in range(n)]
     ys = [float((i * 53) % 1000) for i in range(n)]
+    ent_xs = [(i * 37) % 1000 for i in range(n)]
     print("n =", n)
     for name, fn, args in (
         ("mean", perf2.mean, (xs,)),
@@ -27,9 +28,11 @@ def main():
         ("prefix", perf2.prefix, (xs,)),
         ("moving", lambda a: perf2.moving(a, 32), (xs,)),
         ("corr", perf2.corr, (xs, ys)),
-        ("entropy", lambda a: perf2.entropy([int(v) for v in a]), ([float(int(v)) for v in [int(x) for x in xs]],)),
+        ("entropy", perf2.entropy, (ent_xs,)),
     ):
-        print(f"  {name:10s} {timed(fn, *args)*1e3:8.2f} ms")
+        print(f"  {name:10s} {timed(fn, *args)*1e3:8.4f} ms")
+    h, m = perf2.entropy_detail(ent_xs)
+    print(f"  entropy detail: H={h:.12f} bits, symbols={m}（O(n) 单遍频表）")
 
 
 if __name__ == "__main__":

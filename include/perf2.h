@@ -22,7 +22,17 @@ double p2_corr(const double *x, const double *y, size_t n);
 size_t p2_group_count(const int *keys, size_t n, int *uniq, size_t *counts);
 double p2_group_mean(const int *keys, const double *vals, size_t n, int *uniq, double *means);
 size_t p2_top_freq(const int *a, size_t n, int *vals, size_t *freqs, size_t k);
+
+/* 熵（bits）：单遍频表的 O(n) 实现，数值语义与旧的逐符号累加完全一致。
+ * p2_entropy_ex 额外返回不同符号数 distinct（可为 NULL）。 */
 double p2_entropy(const int *a, size_t n);
+double p2_entropy_ex(const int *a, size_t n, size_t *distinct);
+
+/* 熵计算暂存区的堆占用记账（字节），用于核对“堆占用 <= 3 * 输入字节”。 */
+void   p2_entropy_mem_reset(void);
+size_t p2_entropy_mem_peak(void);
+size_t p2_entropy_mem_live(void);
+
 double p2_skewness(const double *a, size_t n);
 double p2_zscore_max(const double *a, size_t n);
 

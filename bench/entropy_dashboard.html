@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>批次熵统计 · mini-perf-lab2</title>
+<style>
+  :root { color-scheme: light;
+    --surface-1:#fcfcfb; --page:#f9f9f7; --text-primary:#0b0b0b; --text-secondary:#52514e;
+    --text-muted:#898781; --series-1:#2a78d6; --series-1-soft:#cde2fb;
+    --good:#0ca30c; --good-text:#006300; --critical:#d03b3b;
+    --grid:#e1e0d9; --axis:#c3c2b7; --border:rgba(11,11,11,.10);
+    --tooltip-bg:#0b0b0b; --tooltip-ink:#f0efec;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) { color-scheme: dark;
+      --surface-1:#1a1a19; --page:#0d0d0d; --text-primary:#f0efec; --text-secondary:#c3c2b7;
+      --text-muted:#898781; --series-1:#3987e5; --series-1-soft:#1c5cab;
+      --good:#0ca30c; --good-text:#3fd03f; --critical:#e66767;
+      --grid:#2c2c2a; --axis:#383835; --border:rgba(255,255,255,.10);
+      --tooltip-bg:#f0efec; --tooltip-ink:#0b0b0b;
+    }
+  }
+  :root[data-theme="dark"] { color-scheme: dark;
+    --surface-1:#1a1a19; --page:#0d0d0d; --text-primary:#f0efec; --text-secondary:#c3c2b7;
+    --text-muted:#898781; --series-1:#3987e5; --series-1-soft:#1c5cab;
+    --good:#0ca30c; --good-text:#3fd03f; --critical:#e66767;
+    --grid:#2c2c2a; --axis:#383835; --border:rgba(255,255,255,.10);
+    --tooltip-bg:#f0efec; --tooltip-ink:#0b0b0b;
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--page); color:var(--text-primary);
+    font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif; font-size:14px; }
+  .wrap { max-width:1080px; margin:0 auto; padding:28px 20px 56px; }
+  header.top { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; margin-bottom:18px; }
+  h1 { font-size:21px; margin:0 0 6px; font-weight:700; }
+  .sub { color:var(--text-secondary); font-size:13px; line-height:1.6; max-width:760px; }
+  .sub code { background:var(--surface-1); border:1px solid var(--border); border-radius:5px; padding:1px 5px; font-size:12px; }
+  .tools { display:flex; gap:8px; flex-shrink:0; }
+  button { font:inherit; color:var(--text-primary); background:var(--surface-1);
+    border:1px solid var(--border); border-radius:8px; padding:7px 12px; cursor:pointer; }
+  button:hover { border-color:var(--axis); }
+  .cards { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin-bottom:16px; }
+  .card { background:var(--surface-1); border:1px solid var(--border); border-radius:12px; padding:13px 15px; }
+  .card .k { font-size:12px; color:var(--text-secondary); display:flex; align-items:center; gap:6px; }
+  .card .v { font-size:20px; font-weight:680; margin-top:5px; font-variant-numeric:tabular-nums; }
+  .card .bud { font-size:12px; color:var(--text-muted); margin-top:2px; font-variant-numeric:tabular-nums; }
+  .badge { display:inline-flex; align-items:center; gap:4px; font-size:12px; font-weight:650;
+    border-radius:999px; padding:2px 9px; margin-top:7px; }
+  .badge.ok { color:var(--good-text); background:color-mix(in srgb, var(--good) 14%, transparent); }
+  .badge.bad { color:var(--critical); background:color-mix(in srgb, var(--critical) 14%, transparent); }
+  .panel { background:var(--surface-1); border:1px solid var(--border); border-radius:12px; padding:18px 20px; margin-bottom:16px; }
+  .panel h2 { font-size:15px; margin:0 0 4px; }
+  .panel .hint { color:var(--text-muted); font-size:12px; margin-bottom:14px; }
+  /* horizontal bar chart */
+  .chart { position:relative; }
+  .bar-row { display:grid; grid-template-columns:150px 1fr 86px; align-items:center; gap:10px;
+    padding:3px 0; border-radius:6px; outline:none; }
+  .bar-row:focus-visible { box-shadow:0 0 0 2px var(--series-1); }
+  .bar-label { font-size:12px; color:var(--text-secondary); text-align:right;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-variant-numeric:tabular-nums; }
+  .bar-track { position:relative; height:20px; background:transparent;
+    border-bottom:1px solid var(--grid); }
+  .bar-fill { position:absolute; left:0; top:2px; bottom:2px; min-width:2px;
+    background:var(--series-1); border-radius:0 4px 4px 0;
+    transition:width .35s cubic-bezier(.2,.7,.2,1); cursor:default; }
+  .bar-row:hover .bar-fill, .bar-row:focus-visible .bar-fill { background:var(--series-1-soft);
+    outline:1px solid var(--series-1); }
+  .bar-val { font-size:12px; color:var(--text-primary); font-variant-numeric:tabular-nums; }
+  #tip { position:fixed; z-index:30; pointer-events:none; display:none; max-width:280px;
+    background:var(--tooltip-bg); color:var(--tooltip-ink); border-radius:8px; padding:9px 11px;
+    font-size:12px; line-height:1.55; box-shadow:0 8px 28px rgba(0,0,0,.28); }
+  #tip .t-id { font-weight:700; margin-bottom:2px; }
+  #tip .t-mut { opacity:.75; }
+  .scroll { max-height:460px; overflow:auto; border:1px solid var(--border); border-radius:10px; }
+  table { border-collapse:collapse; width:100%; font-size:12.5px; }
+  th,td { border-bottom:1px solid var(--grid); padding:7px 10px; text-align:right;
+    font-variant-numeric:tabular-nums; white-space:nowrap; }
+  th { background:var(--surface-1); color:var(--text-secondary); position:sticky; top:0; z-index:1; }
+  td:first-child,th:first-child { text-align:left; }
+  tbody tr:hover { background:color-mix(in srgb, var(--series-1) 7%, transparent); }
+  .empty { color:var(--text-muted); padding:26px; text-align:center; }
+  .foot { color:var(--text-muted); font-size:12px; margin-top:10px; }
+  @media (max-width:860px) { .cards { grid-template-columns:repeat(2,1fr); }
+    .bar-row { grid-template-columns:96px 1fr 64px; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div>
+      <h1>批次熵统计 · 服务端统计路径</h1>
+      <div class="sub">每批整数符号经 <code>p2_entropy</code> 单遍频表计算（整批一次 ctypes 调用、
+        连续 int32 缓冲零拷贝），结果写入 SQLite 表 <code>batch_entropy</code>，
+        本页通过 <code>/api/batches</code> 与 <code>/api/gate</code> 只读展示。</div>
+    </div>
+    <div class="tools">
+      <button id="themeBtn" type="button">🌙 深色</button>
+      <button id="refreshBtn" type="button">刷新</button>
+    </div>
+  </header>
+
+  <section class="cards" id="gateCards" aria-label="四个规模点验收状态">
+    <div class="card"><div class="k">验收状态加载中…</div></div>
+  </section>
+
+  <section class="panel">
+    <h2>各批次香农熵（bits）</h2>
+    <div class="hint">条形长度按熵值比例；悬停或键盘聚焦条形查看批次明细；数据与下方统计表一致。</div>
+    <div class="chart" id="chart" role="img" aria-label="各批次熵值水平条形图，完整数据见下方表格">
+      <div class="empty">加载中…</div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>统计表 batch_entropy</h2>
+    <div class="hint">SQLite <code>bench/entropy_stats.db</code> · 按最近写入倒序</div>
+    <div class="scroll">
+      <table>
+        <thead><tr>
+          <th>batch_id</th><th>n</th><th>符号数</th><th>熵 (bits)</th><th>熵 (nats)</th>
+          <th>计算耗时 ms</th><th>来源</th><th>写入时间</th>
+        </tr></thead>
+        <tbody id="tblBody"><tr><td colspan="8" class="empty">加载中…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="foot" id="updatedAt"></div>
+  </section>
+</div>
+<div id="tip" role="status"></div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const tip = $("#tip");
+const fmtNum = (x, d=3) => (x==null || !isFinite(x)) ? "—" : Number(x).toFixed(d);
+function fmtTimeS(s){ if (s == null) return "—"; return s < 1e-3 ? (s*1e6).toFixed(1)+" µs"
+  : s < 1 ? (s*1e3).toFixed(2)+" ms" : s.toFixed(3)+" s"; }
+function fmtMs(ms){ return ms==null ? "—" : ms.toFixed(3); }
+
+async function getJSON(u){ const r = await fetch(u, {cache:"no-store"}); if(!r.ok) throw new Error(u+" "+r.status); return r.json(); }
+
+function renderGate(report){
+  const box = $("#gateCards");
+  if (!report || !report.points) {
+    box.innerHTML = `<div class="card"><div class="k">规模点验收</div>
+      <div class="v" style="font-size:14px">报告缺失</div>
+      <div class="bud">运行 <code>make accept</code> 生成报告</div></div>`;
+    return;
+  }
+  const label = {5000:"5,000", 50000:"50,000", 500000:"500,000", 10000000:"10,000,000"};
+  box.innerHTML = report.points.map(p => {
+    const ok = !!p.ok;
+    return `<div class="card">
+      <div class="k">n = ${label[p.n] ?? p.n}</div>
+      <div class="v">${fmtTimeS(p.best_s)}</div>
+      <div class="bud">预算 ${fmtTimeS(p.budget_s)} · ${p.ns_per_elem.toFixed(2)} ns/元素</div>
+      <span class="badge ${ok ? "ok" : "bad"}">${ok ? "✓ 达标" : "✗ 未达标"}</span>
+    </div>`;
+  }).join("");
+}
+
+function renderChart(rows){
+  const chart = $("#chart");
+  if (!rows.length) { chart.innerHTML = `<div class="empty">统计表为空</div>`; return; }
+  const ordered = [...rows].sort((a,b) => a.entropy_bits - b.entropy_bits); // 低值在上
+  const maxH = Math.max(...ordered.map(r => r.entropy_bits), 1e-9);
+  chart.innerHTML = ordered.map((r, i) => {
+    const pct = Math.max(0, r.entropy_bits / maxH * 100);
+    const w = r.entropy_bits > 0 ? pct : 0;
+    return `<div class="bar-row" tabindex="0" data-i="${i}"
+        aria-label="${r.batch_id}，熵 ${fmtNum(r.entropy_bits,6)} bits，n=${r.n}，符号 ${r.symbols}">
+      <div class="bar-label" title="${r.batch_id}">${r.batch_id}</div>
+      <div class="bar-track">
+        <div class="bar-fill" style="width:${w.toFixed(2)}%"></div>
+      </div>
+      <div class="bar-val">${fmtNum(r.entropy_bits, 3)}</div>
+    </div>`;
+  }).join("");
+  const byId = new Map(ordered.map(r => [r.batch_id, r]));
+  chart.querySelectorAll(".bar-row").forEach(row => {
+    const r = ordered[Number(row.dataset.i)];
+    const show = (e) => {
+      tip.innerHTML = `<div class="t-id">${r.batch_id}</div>
+        <div>熵 <b>${fmtNum(r.entropy_bits, 9)}</b> bits（${fmtNum(r.entropy_nats, 6)} nats）</div>
+        <div class="t-mut">n=${r.n.toLocaleString()} · 不同符号 ${r.symbols.toLocaleString()}</div>
+        <div class="t-mut">计算 ${fmtMs(r.elapsed_ms)} ms · ${r.source} · ${r.created_at}</div>`;
+      tip.style.display = "block";
+      move(e);
+    };
+    const move = (e) => {
+      const x = Math.min(e.clientX + 14, window.innerWidth - 296);
+      const y = Math.min(e.clientY + 14, window.innerHeight - tip.offsetHeight - 8);
+      tip.style.left = x + "px"; tip.style.top = y + "px";
+    };
+    row.addEventListener("mouseenter", show);
+    row.addEventListener("mousemove", move);
+    row.addEventListener("mouseleave", () => tip.style.display = "none");
+    row.addEventListener("focus", () => {
+      const rect = row.getBoundingClientRect();
+      show({clientX: rect.left + rect.width/2, clientY: rect.top});
+    });
+    row.addEventListener("blur", () => tip.style.display = "none");
+  });
+}
+
+function renderTable(rows){
+  const body = $("#tblBody");
+  if (!rows.length) { body.innerHTML = `<tr><td colspan="8" class="empty">统计表为空</td></tr>`; return; }
+  body.innerHTML = rows.map(r => `<tr>
+    <td>${r.batch_id}</td>
+    <td>${r.n.toLocaleString()}</td>
+    <td>${r.symbols.toLocaleString()}</td>
+    <td>${fmtNum(r.entropy_bits, 9)}</td>
+    <td>${fmtNum(r.entropy_nats, 6)}</td>
+    <td>${fmtMs(r.elapsed_ms)}</td>
+    <td>${r.source}</td>
+    <td>${r.created_at}</td>
+  </tr>`).join("");
+}
+
+async function refresh(){
+  try {
+    const [b, g] = await Promise.all([getJSON("/api/batches"), getJSON("/api/gate").catch(() => null)]);
+    renderGate(g);
+    renderChart(b.batches || []);
+    renderTable(b.batches || []);
+    $("#updatedAt").textContent = "最近刷新：" + new Date().toLocaleTimeString();
+  } catch (e) {
+    $("#chart").innerHTML = `<div class="empty">接口请求失败：${String(e)}</div>`;
+  }
+}
+
+const root = document.documentElement;
+const savedTheme = localStorage.getItem("entropy-theme");
+if (savedTheme) root.dataset.theme = savedTheme;
+function syncThemeBtn(){
+  const dark = root.dataset.theme === "dark" ||
+    (!root.dataset.theme && matchMedia("(prefers-color-scheme: dark)").matches);
+  $("#themeBtn").textContent = dark ? "☀️ 浅色" : "🌙 深色";
+}
+$("#themeBtn").addEventListener("click", () => {
+  const dark = root.dataset.theme === "dark" ||
+    (!root.dataset.theme && matchMedia("(prefers-color-scheme: dark)").matches);
+  if (dark) { root.dataset.theme = "light"; localStorage.setItem("entropy-theme","light"); }
+  else { root.dataset.theme = "dark"; localStorage.setItem("entropy-theme","dark"); }
+  syncThemeBtn();
+});
+$("#refreshBtn").addEventListener("click", refresh);
+syncThemeBtn();
+refresh();
+setInterval(refresh, 15000);
+</script>
+</body>
+</html>

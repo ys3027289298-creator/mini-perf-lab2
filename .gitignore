@@ -2,4 +2,6 @@ build/
 *.o
 *.so
 *.d
+*.db
 __pycache__/
+.pytest_cache/
