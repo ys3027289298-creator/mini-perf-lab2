@@ -1,6 +1,7 @@
 #include "perf2.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #include <math.h>
 
 static int cmp_d(const void *a, const void *b) {
@@ -186,22 +187,156 @@ double p2_group_mean(const int *keys, const double *vals, size_t n, int *uniq, d
     return (double)m;
 }
 
-size_t p2_top_freq(const int *a, size_t n, int *vals, size_t *freqs, size_t k) {
-    if (n == 0 || k == 0) return 0;
-    int *u = (int *)malloc(n * sizeof(int));
-    size_t *c = (size_t *)malloc(n * sizeof(size_t));
-    if (!u || !c) { free(u); free(c); return 0; }
-    size_t m = p2_group_count(a, n, u, c);
-    /* 选择排序取前 k，每轮全扫 */
-    for (size_t i = 0; i < k && i < m; i++) {
-        size_t best = i;
-        for (size_t j = i + 1; j < m; j++) if (c[j] > c[best]) best = j;
-        size_t tc = c[i]; c[i] = c[best]; c[best] = tc;
-        int tv = u[i]; u[i] = u[best]; u[best] = tv;
-        vals[i] = u[i]; freqs[i] = c[i];
+/* ---- top_freq 快路径：开址哈希计数 + 定长最小堆 ---- */
+
+/* 紧凑哈希条目：键 4B + 计数 4B，单表 8B/槽（无填充）。
+ * cnt==0 即空槽（任一真实键频次恒 >=1），calloc 后无需额外标记。
+ * 计数用 uint32：单键频次 <= n，题目最大 n=1e7 < 2^32，不会溢出。
+ * 表容量恒为 2 的幂、装载率 <= 0.7，扩容时整表重哈希。 */
+typedef struct {
+    int32_t  key;
+    uint32_t cnt;
+} p2_fentry;
+
+typedef struct {
+    p2_fentry *e;
+    size_t     cap;   /* 2 的幂 */
+    size_t     mask;
+    size_t     used;
+} p2_ftab;
+
+static size_t p2_hash_key(int k) {
+    uint32_t x = (uint32_t)k * 2654435761u;
+    return (size_t)(x ^ (x >> 16));
+}
+
+static int p2_ftab_grow(p2_ftab *t) {
+    size_t ncap = t->cap ? t->cap * 2 : 16;
+    p2_fentry *ne = (p2_fentry *)calloc(ncap, sizeof(p2_fentry));
+    if (!ne) return 0;
+    size_t nmask = ncap - 1;
+    for (size_t i = 0; i < t->cap; i++) {
+        if (t->e[i].cnt == 0) continue;
+        size_t h = p2_hash_key(t->e[i].key) & nmask;
+        while (ne[h].cnt) h = (h + 1) & nmask;
+        ne[h] = t->e[i];
     }
-    size_t r = (k < m) ? k : m;
-    free(u); free(c);
+    free(t->e);
+    t->e = ne;
+    t->cap = ncap;
+    t->mask = nmask;
+    return 1;
+}
+
+/* 查找 key：命中返回槽下标，未命中返回 cap（哨兵），不暴露空槽。 */
+static inline size_t p2_ftab_find(p2_ftab *t, int key) {
+    size_t h = p2_hash_key(key) & t->mask;
+    while (t->e[h].cnt) {
+        if (t->e[h].key == key) return h;
+        h = (h + 1) & t->mask;
+    }
+    return t->cap;
+}
+
+/* 插入定位：键不存在时返回其应落入的空槽（调用方保证此时确有空槽）。 */
+static inline size_t p2_ftab_insert_slot(p2_ftab *t, int key) {
+    size_t h = p2_hash_key(key) & t->mask;
+    while (t->e[h].cnt) h = (h + 1) & t->mask;
+    return h;
+}
+
+/* 堆项：频次优先，频次相同按键升序。 */
+typedef struct { int key; size_t freq; } p2_tfitem;
+
+/* 全序比较，定义"谁更该被淘汰"的次序（堆顶 = 序最小 = 最弱者）：
+ *   频次低者更弱；频次相同则键大者更弱（同频要保留值更小的）。
+ * 返回 <0 表示 a 比 b 更弱，0 表示同级，>0 表示 a 更强。
+ * 用三态全序而非单一偏序，保证同频元素在堆内也按键严格定位，
+ * 淘汰时不会误删同频中键更小的项。 */
+static inline int p2_rank_cmp(const p2_tfitem *a, const p2_tfitem *b) {
+    if (a->freq != b->freq)
+        return (a->freq > b->freq) - (a->freq < b->freq); /* 频次高=强=正数 */
+    return (b->key > a->key) - (b->key < a->key);         /* 键小=强=正数 */
+}
+
+/* 输出排序：频次降序，同频键升序（即上面"强"次序的降序）。 */
+static int p2_tf_cmp_desc(const void *pa, const void *pb) {
+    const p2_tfitem *a = (const p2_tfitem *)pa;
+    const p2_tfitem *b = (const p2_tfitem *)pb;
+    if (a->freq != b->freq) return (a->freq < b->freq) - (a->freq > b->freq);
+    return (a->key > b->key) - (a->key < b->key);
+}
+
+/* 取频次最高的前 k 个值。
+ * 一次过输入完成哈希计数（O(n) 期望），再用容量 k 的最小堆在 m 个
+ * 不同值上做 O(m log k) 的筛选，不再对输入或候选做任何重扫。
+ * 输出按频次降序；频次相同按值升序。返回写入的项数（min(k, 不同值数)）。 */
+size_t p2_top_freq(const int *a, size_t n, int *vals, size_t *freqs, size_t k) {
+    if (n == 0 || k == 0 || !vals || !freqs) return 0;
+
+    p2_ftab t = {0};
+    if (!p2_ftab_grow(&t)) return 0;
+    for (size_t i = 0; i < n; i++) {
+        size_t h = p2_ftab_find(&t, a[i]);
+        if (h < t.cap) {
+            t.e[h].cnt++;
+        } else {
+            /* 先扩容（装载率到 0.7），再在扩容后的新表上定位空槽，
+             * 杜绝拿着扩容前的槽位去写新表。 */
+            if ((t.used + 1) * 10 >= t.cap * 7 && !p2_ftab_grow(&t)) {
+                free(t.e);
+                return 0;
+            }
+            h = p2_ftab_insert_slot(&t, a[i]);
+            t.e[h].key = a[i];
+            t.e[h].cnt = 1;
+            t.used++;
+        }
+    }
+
+    size_t hcap = k < t.used ? k : t.used;
+    p2_tfitem *heap = (p2_tfitem *)malloc(hcap * sizeof(p2_tfitem));
+    if (!heap) { free(t.e); return 0; }
+    size_t hn = 0;
+    for (size_t i = 0; i < t.cap; i++) {
+        if (t.e[i].cnt == 0) continue;
+        p2_tfitem cur = { t.e[i].key, (size_t)t.e[i].cnt };
+        if (hn < hcap) {
+            /* 上浮建最小堆：父比 cur 强（cmp>0）就把父挪下，弱者上浮 */
+            size_t c = hn++;
+            while (c > 0) {
+                size_t p = (c - 1) / 2;
+                if (p2_rank_cmp(&heap[p], &cur) <= 0) break;
+                heap[c] = heap[p];
+                c = p;
+            }
+            heap[c] = cur;
+        } else if (p2_rank_cmp(&cur, &heap[0]) > 0) {
+            /* cur 严格强于堆顶（当前最弱入选者）才替换，再下沉恢复堆序。
+             * 同级（同频且键不更小）不替换，同频稳定保留小键。 */
+            heap[0] = cur;
+            size_t c = 0;
+            for (;;) {
+                size_t l = c * 2 + 1, r = l + 1, w = c;
+                /* 取较弱的孩子（cmp 较小者）与之交换，让弱者沉向堆顶 */
+                if (l < hn && p2_rank_cmp(&heap[l], &heap[w]) < 0) w = l;
+                if (r < hn && p2_rank_cmp(&heap[r], &heap[w]) < 0) w = r;
+                if (w == c) break;
+                p2_tfitem tmp = heap[c]; heap[c] = heap[w]; heap[w] = tmp;
+                c = w;
+            }
+        }
+    }
+
+    size_t r = hn;
+    qsort(heap, r, sizeof(p2_tfitem), p2_tf_cmp_desc);
+    for (size_t i = 0; i < r; i++) {
+        vals[i] = heap[i].key;
+        freqs[i] = heap[i].freq;
+    }
+
+    free(heap);
+    free(t.e);
     return r;
 }
 
