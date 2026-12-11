@@ -42,17 +42,177 @@ double p2_median(const double *a, size_t n) {
     return r;
 }
 
-/* 分位：拷贝 + 全排 + 线性插值 */
+/* ================= 分位内核（多目标选择树） =================
+ *
+ * 旧路径每次取一个分位都 malloc + memcpy + qsort 整份数据，k 个分位就是
+ * k 遍全排，中间结果一律不共享。新内核把全部目标秩归到一起，只拷贝一份
+ * 数据，只走一棵 3-way 分区选择树：每个分区只把落在本区间的目标继续下钻，
+ * 所有分位共用同一批分区结果。取 k 个分位的代价接近取 1 个。
+ *
+ * 取秩与插值表达式与旧实现逐字一致（pos = q*(n-1)，floor 后线性插值），
+ * 所以结果与“全排后插值”逐位相同（测试里逐位对拍 p2_percentile_ref）。
+ */
+
+static _Thread_local size_t g_pct_peak = 0, g_pct_live = 0;
+
+void p2_pct_mem_reset(void) { g_pct_peak = 0; g_pct_live = 0; }
+size_t p2_pct_mem_peak(void) { return g_pct_peak; }
+size_t p2_pct_mem_live(void) { return g_pct_live; }
+
+static void *pct_alloc(size_t bytes) {
+    void *p = malloc(bytes);
+    if (p) {
+        g_pct_live += bytes;
+        if (g_pct_live > g_pct_peak) g_pct_peak = g_pct_live;
+    }
+    return p;
+}
+static void pct_free(void *p, size_t bytes) {
+    if (p) { free(p); g_pct_live -= bytes; }
+}
+
+static inline void dswap(double *a, double *b) { double t = *a; *a = *b; *b = t; }
+static inline double dmed3(double a, double b, double c) {
+    return a < b ? (b < c ? b : (a < c ? c : a)) : (a < c ? a : (b < c ? c : b));
+}
+static void d_isort(double *a, size_t lo, size_t hi) {
+    for (size_t i = lo + 1; i < hi; i++) {
+        double v = a[i];
+        size_t j = i;
+        while (j > lo && a[j - 1] > v) { a[j] = a[j - 1]; j--; }
+        a[j] = v;
+    }
+}
+
+/* Tukey 九点取样取枢轴：倒序/有序/重复值都不会退化成单边分区。 */
+static double pick_pivot(const double *a, size_t lo, size_t hi) {
+    size_t n = hi - lo;
+    if (n >= 128) {
+        size_t s = (n - 1) / 8;
+        double x1 = dmed3(a[lo], a[lo + s], a[lo + 2 * s]);
+        double x2 = dmed3(a[lo + 3 * s], a[lo + 4 * s], a[lo + 5 * s]);
+        double x3 = dmed3(a[lo + 6 * s], a[lo + 7 * s], a[lo + 8 * s]);
+        return dmed3(x1, x2, x3);
+    }
+    return dmed3(a[lo], a[lo + n / 2], a[hi - 1]);
+}
+
+/* Dutch-flag 三路分区：a[lo..lt) < pv, a[lt..gt) == pv, a[gt..hi) > pv。 */
+static void partition3(double *a, size_t lo, size_t hi, double pv,
+                       size_t *pl, size_t *pg) {
+    size_t lt = lo, gt = hi, i = lo;
+    while (i < gt) {
+        double v = a[i];
+        if (v < pv) { dswap(&a[lt], &a[i]); lt++; i++; }
+        else if (v > pv) { gt--; dswap(&a[i], &a[gt]); }
+        else i++;
+    }
+    *pl = lt; *pg = gt;
+}
+
+static size_t depth_limit(size_t n) {
+    size_t d = 0;
+    while (n > 1) { n >>= 1; d++; }
+    return 2 * d + 4;   /* 枢轴取样足够好时远用不到；超限整段 qsort 保底 */
+}
+
+/* 在 a[lo..hi) 上把 rk[r0..r1) 这批绝对秩逐个落位。
+ * 分区后等值带里的目标已经就位；左右目标继续在各自子区间里下钻。 */
+static void msel(double *a, size_t lo, size_t hi,
+                 const size_t *rk, size_t r0, size_t r1, int depth) {
+    if (r1 <= r0 || hi <= lo) return;
+    size_t n = hi - lo;
+    if (n <= 32) { d_isort(a, lo, hi); return; }
+    if (depth <= 0) { qsort(a + lo, n, sizeof(double), cmp_d); return; }
+    double pv = pick_pivot(a, lo, hi);
+    size_t lt, gt;
+    partition3(a, lo, hi, pv, &lt, &gt);
+    size_t m1 = r0; while (m1 < r1 && rk[m1] < lt) m1++;
+    size_t m2 = m1; while (m2 < r1 && rk[m2] < gt) m2++;
+    msel(a, lo, lt, rk, r0, m1, depth - 1);   /* 左侧目标 */
+    msel(a, gt, hi, rk, m2, r1, depth - 1);   /* 右侧目标；[m1,m2) 已就位 */
+}
+
+/* 把分位 q 归一到 [0,1]；NaN/负值按 0、超过 1 按 1。 */
+static inline double clamp_q(double q) {
+    if (!(q >= 0.0)) return 0.0;     /* 同时吃掉 NaN */
+    return q > 1.0 ? 1.0 : q;
+}
+
+/* 线性插值取分位值：与旧 p2_percentile 同一表达式、同一求值次序。 */
+static inline double interp_at(const double *sorted, size_t n, double q) {
+    double pos = q * (double)(n - 1);
+    size_t i = (size_t)pos;
+    if (i >= n) i = n - 1;
+    double frac = pos - (double)i;
+    return (i + 1 < n) ? sorted[i] * (1.0 - frac) + sorted[i + 1] * frac
+                       : sorted[n - 1];
+}
+
+int p2_percentiles(const double *a, size_t n, const double *qs, size_t m,
+                   double *out) {
+    if (m && (!out || !qs || (n && !a))) return -1;
+    if (n == 0) {
+        for (size_t j = 0; j < m; j++) out[j] = 0.0;
+        return 0;
+    }
+    if (m == 0) return 0;
+
+    size_t wbytes = n * sizeof(double);
+    double *w = (double *)pct_alloc(wbytes);
+    if (!w) return -1;
+    memcpy(w, a, wbytes);
+
+    /* 每个分位最多需要两个相邻秩（i 与 i+1）；去重后按序归并。 */
+    size_t rcap = 2 * m + 1;
+    size_t *rk = (size_t *)pct_alloc(rcap * sizeof(size_t));
+    if (!rk) { pct_free(w, wbytes); return -1; }
+
+    size_t nr = 0;
+    for (size_t j = 0; j < m; j++) {
+        double q = clamp_q(qs[j]);
+        double pos = q * (double)(n - 1);
+        size_t i = (size_t)pos;
+        if (i >= n) i = n - 1;
+        for (size_t z = 0; z < 2; z++) {
+            size_t r = i + z;
+            if (z == 1 && r >= n) break;
+            /* rk 规模 <= 2m，线性插入足够；去重 */
+            size_t p = nr;
+            while (p > 0 && rk[p - 1] > r) { rk[p] = rk[p - 1]; p--; }
+            if (p == 0 || rk[p - 1] != r) { rk[p] = r; nr++; }
+        }
+    }
+
+    if (nr >= 2) msel(w, 0, n, rk, 0, nr, (int)depth_limit(n));
+    else if (nr == 1) {
+        /* 单目标：直接落位即可（msel 的等价特例，省一次树遍历） */
+        msel(w, 0, n, rk, 0, 1, (int)depth_limit(n));
+    }
+
+    for (size_t j = 0; j < m; j++)
+        out[j] = interp_at(w, n, clamp_q(qs[j]));
+
+    pct_free(rk, rcap * sizeof(size_t));
+    pct_free(w, wbytes);
+    return 0;
+}
+
+/* 单分位：走同一批量内核，结果与 p2_percentile_ref 逐位一致。 */
 double p2_percentile(const double *a, size_t n, double q) {
+    double out = 0.0;
+    if (p2_percentiles(a, n, &q, 1, &out) != 0) return 0.0;
+    return out;
+}
+
+/* 旧参考：拷贝 + 全排 + 线性插值。保留供逐位对拍，不进入热路径。 */
+double p2_percentile_ref(const double *a, size_t n, double q) {
     if (n == 0) return 0.0;
     double *c = (double *)malloc(n * sizeof(double));
     if (!c) return 0.0;
     memcpy(c, a, n * sizeof(double));
     qsort(c, n, sizeof(double), cmp_d);
-    double pos = q * (double)(n - 1);
-    size_t i = (size_t)pos;
-    double frac = pos - (double)i;
-    double r = (i + 1 < n) ? c[i] * (1.0 - frac) + c[i + 1] * frac : c[n - 1];
+    double r = interp_at(c, n, clamp_q(q));
     free(c);
     return r;
 }

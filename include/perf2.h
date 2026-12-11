@@ -6,7 +6,19 @@ double p2_mean(const double *a, size_t n);
 double p2_variance(const double *a, size_t n);
 double p2_median(const double *a, size_t n);
 double p2_percentile(const double *a, size_t n, double q);
+double p2_percentile_ref(const double *a, size_t n, double q);
 double p2_mode(const int *a, size_t n);
+
+/* ---- 分位批（共享一次选择树） ----
+ * 一次算齐 m 个分位：内部只拷贝一份数据、只跑一次多目标 3-way 选择，
+ * 所有分位共用中间分区结果；输出与旧的全排+线性插值逐位相同。
+ * qs/out 由调用方提供；返回 0 成功，-1 表示参数/分配错误。 */
+int    p2_percentiles(const double *a, size_t n, const double *qs, size_t m, double *out);
+
+/* 分位内核的堆记账（只统计本内核的暂存，不含调用方缓冲）。 */
+void   p2_pct_mem_reset(void);
+size_t p2_pct_mem_peak(void);
+size_t p2_pct_mem_live(void);
 
 long   p2_sum_int(const int *a, size_t n);
 long   p2_min_int(const int *a, size_t n);
