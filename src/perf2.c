@@ -145,18 +145,55 @@ void p2_moving_avg(const double *a, size_t n, size_t w, double *out) {
     }
 }
 
-/* 相关系数：每对都重算两边的均值 */
-double p2_corr(const double *x, const double *y, size_t n) {
-    if (n < 2) return 0.0;
-    double sxy = 0, sxx = 0, syy = 0;
+/* 两列的中心化二阶矩 Cxx=Σ(xi-x̄)²、Cyy、Cxy，一趟扫描完成。
+ * 以各自首元素为锚：u_i = x_i - x[0]，而 x_i - x̄ = u_i - ū，所以
+ *   Cxx = Σu² - (Σu)²/n，Cyy、Cxy 同理。
+ * 锚点把整批公共平移精确（或近乎精确）地吸收掉，避免“先求大均值再逐点
+ * 相减 / raw 平方和相减”在大偏移下的灾难性抵消；每对数据只读一遍。
+ * 返回 0 表示两列都有非零方差；n<2 或任一列零方差时返回 -1（输出矩
+ * 已夹到非负，调用方在 -1 时不使用它们）。 */
+static int p2_pair_moments(const double *x, const double *y, size_t n,
+                            double *cxx, double *cyy, double *cxy) {
+    *cxx = 0.0;
+    *cyy = 0.0;
+    *cxy = 0.0;
+    if (n < 2) return -1;
+
+    double ax = x[0];
+    double ay = y[0];
+    double su = 0.0, sv = 0.0;
+    double suu = 0.0, svv = 0.0, suv = 0.0;
     for (size_t i = 0; i < n; i++) {
-        double mx = p2_mean(x, n), my = p2_mean(y, n);
-        sxy += (x[i] - mx) * (y[i] - my);
-        sxx += (x[i] - mx) * (x[i] - mx);
-        syy += (y[i] - my) * (y[i] - my);
+        double u = x[i] - ax;
+        double v = y[i] - ay;
+        su += u;
+        sv += v;
+        suu += u * u;
+        svv += v * v;
+        suv += u * v;
     }
-    if (sxx <= 0 || syy <= 0) return 0.0;
-    return sxy / sqrt(sxx * syy);
+
+    double dn = (double)n;
+    double xx = suu - (su * su) / dn;
+    double yy = svv - (sv * sv) / dn;
+    double xy = suv - (su * sv) / dn;
+    /* 舍入可能让近常量列的矩出现微小负值，按零方差处理 */
+    if (xx < 0.0) xx = 0.0;
+    if (yy < 0.0) yy = 0.0;
+    *cxx = xx;
+    *cyy = yy;
+    *cxy = xy;
+    return (xx > 0.0 && yy > 0.0) ? 0 : -1;
+}
+
+/* 相关系数：单趟锚定中心化，O(n)；结果夹到 [-1,1] 防舍入越界 */
+double p2_corr(const double *x, const double *y, size_t n) {
+    double xx, yy, xy;
+    if (p2_pair_moments(x, y, n, &xx, &yy, &xy) != 0) return 0.0;
+    double r = xy / sqrt(xx * yy);
+    if (r > 1.0) r = 1.0;
+    if (r < -1.0) r = -1.0;
+    return r;
 }
 
 size_t p2_group_count(const int *keys, size_t n, int *uniq, size_t *counts) {
@@ -518,9 +555,18 @@ double p2_kendall(const double *x, const double *y, size_t n) {
     return tot ? (double)(c - d) / (double)tot : 0.0;
 }
 
+/* 决定系数 R^2（y 对 x 做含截距一元线性拟合）：
+ *   R^2 = Cxy^2 / (Cxx * Cyy) = corr(x,y)^2，按定义落在 [0,1]。
+ * 直接用平方比而不是“先算 r 再平方”：两批逐位相同时，u、v 序列与三个
+ * 累加量位级一致，分子 Cxy*Cxy 与分母 Cxx*Cyy 是同一个舍入乘积，自除
+ * 严格得到 1.0；末尾再夹一次，杜绝任何舍入把结果推出 [0,1]。 */
 double p2_r2(const double *x, const double *y, size_t n) {
-    double r = p2_corr(x, y, n);
-    return r * r;
+    double xx, yy, xy;
+    if (p2_pair_moments(x, y, n, &xx, &yy, &xy) != 0) return 0.0;
+    double r2 = (xy * xy) / (xx * yy);
+    if (!(r2 >= 0.0)) r2 = 0.0;   /* NaN（如 inf 参与）按 0 处理 */
+    if (r2 > 1.0) r2 = 1.0;
+    return r2;
 }
 
 void p2_linear_fit(const double *x, const double *y, size_t n, double *slope, double *intercept) {

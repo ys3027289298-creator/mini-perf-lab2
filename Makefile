@@ -29,9 +29,12 @@ test: all
 bench: all
 	python3 bench/bench.py
 
+accept: all
+	python3 tests/accept_r2.py
+
 clean:
 	rm -rf build
 
 -include $(wildcard build/*/*.d)
 
-.PHONY: all test bench clean
+.PHONY: all test bench accept clean
