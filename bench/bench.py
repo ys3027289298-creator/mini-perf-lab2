@@ -26,8 +26,9 @@ def main():
         ("p90", lambda a: perf2.percentile(a, 0.9), (xs,)),
         ("prefix", perf2.prefix, (xs,)),
         ("moving", lambda a: perf2.moving(a, 32), (xs,)),
+        ("mstd32", lambda a: perf2.moving_std(a, 32), (xs,)),
         ("corr", perf2.corr, (xs, ys)),
-        ("entropy", lambda a: perf2.entropy([int(v) for v in a]), ([float(int(v)) for v in [int(x) for x in xs]],)),
+        ("entropy", lambda a: perf2.entropy([int(v) for v in a]), (xs,)),
     ):
         print(f"  {name:10s} {timed(fn, *args)*1e3:8.2f} ms")
 

@@ -1,6 +1,7 @@
 CC ?= gcc
 BASE ?= -D_POSIX_C_SOURCE=200809L -std=c11 -Wall -Wextra -Iinclude -g -O2 -fPIC
 MODE ?= plain
+GATE_ITERS ?= 51
 ifeq ($(MODE),asan)
 SAN := -fsanitize=address,undefined -fno-omit-frame-pointer
 else
@@ -23,15 +24,25 @@ build/$(MODE)/libperf2.so: build/$(MODE)/perf2.o
 build/$(MODE)/test_perf2: tests/test_perf2.c build/$(MODE)/perf2.o | build/$(MODE)
 	$(CC) $(CFLAGS) $< build/$(MODE)/perf2.o $(LDFLAGS) -lm -o $@
 
-test: all
+build/$(MODE)/test_moving_std: tests/test_moving_std.c build/$(MODE)/perf2.o | build/$(MODE)
+	$(CC) $(CFLAGS) $< build/$(MODE)/perf2.o $(LDFLAGS) -lm -o $@
+
+build/$(MODE)/bench_moving_std: bench/bench_moving_std.c build/$(MODE)/perf2.o | build/$(MODE)
+	$(CC) $(CFLAGS) $< build/$(MODE)/perf2.o $(LDFLAGS) -lm -o $@
+
+test: all build/$(MODE)/test_moving_std
 	./build/$(MODE)/test_perf2
+	./build/$(MODE)/test_moving_std
 
 bench: all
 	python3 bench/bench.py
+
+bench-mstd: all build/$(MODE)/bench_moving_std
+	./build/$(MODE)/bench_moving_std gate $(GATE_ITERS)
 
 clean:
 	rm -rf build
 
 -include $(wildcard build/*/*.d)
 
-.PHONY: all test bench clean
+.PHONY: all test bench bench-mstd clean

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """ctypes 绑定。"""
+import array
 import ctypes
 import os
 
@@ -19,7 +20,7 @@ _I = ctypes.POINTER(ctypes.c_int)
 _SZ = ctypes.c_size_t
 _LG = ctypes.c_long
 
-for n in ("p2_mean", "p2_variance", "p2_median", "p2_entropy", "p2_skewness", "p2_zscore_max"):
+for n in ("p2_mean", "p2_variance", "p2_median", "p2_skewness", "p2_zscore_max"):
     getattr(_LIB, n).argtypes = [_D, _SZ]
     getattr(_LIB, n).restype = ctypes.c_double
 for n in ("p2_percentile",):
@@ -27,6 +28,8 @@ for n in ("p2_percentile",):
     getattr(_LIB, n).restype = ctypes.c_double
 _LIB.p2_mode.argtypes = [_I, _SZ]
 _LIB.p2_mode.restype = ctypes.c_double
+_LIB.p2_entropy.argtypes = [_I, _SZ]
+_LIB.p2_entropy.restype = ctypes.c_double
 for n in ("p2_sum_int", "p2_min_int", "p2_max_int"):
     getattr(_LIB, n).argtypes = [_I, _SZ]
     getattr(_LIB, n).restype = _LG
@@ -40,6 +43,8 @@ _LIB.p2_prefix_sum.argtypes = [_D, _SZ, _D]
 _LIB.p2_prefix_sum.restype = None
 _LIB.p2_moving_avg.argtypes = [_D, _SZ, _SZ, _D]
 _LIB.p2_moving_avg.restype = None
+_LIB.p2_moving_std.argtypes = [_D, _SZ, _SZ, _D]
+_LIB.p2_moving_std.restype = None
 _LIB.p2_corr.argtypes = [_D, _SZ and _D, _SZ]
 _LIB.p2_corr.argtypes = [_D, _D, _SZ]
 _LIB.p2_corr.restype = ctypes.c_double
@@ -70,6 +75,22 @@ def prefix(xs):
 def moving(xs, w):
     out = (ctypes.c_double * len(xs))()
     _LIB.p2_moving_avg(_d(xs), len(xs), w, out)
+    return list(out)
+def moving_std(xs, w):
+    """滑动样本标准差（O(n) 滚动和/平方和），返回长度 n-w+1 的 list。
+
+    w == 1 时结果全为 0；w == n 时只有一个值；常数序列结果全为 0。
+    输入经 array('d') 建缓冲再以 ctypes 数组视图零拷贝传入，
+    避免 (c_double*n)(*xs) 展开上万个位置参数的封送开销。
+    """
+    w = int(w)
+    n = len(xs)
+    if w <= 0 or w > n:
+        return []
+    src = array.array("d", xs)
+    view = (ctypes.c_double * n).from_buffer(src)
+    out = (ctypes.c_double * (n - w + 1))()
+    _LIB.p2_moving_std(view, n, w, out)
     return list(out)
 def corr(x, y): return _LIB.p2_corr(_d(x), _d(y), len(x))
 def entropy(xs): return _LIB.p2_entropy(_i(xs), len(xs))
