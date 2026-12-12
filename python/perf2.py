@@ -43,6 +43,8 @@ _LIB.p2_moving_avg.restype = None
 _LIB.p2_corr.argtypes = [_D, _SZ and _D, _SZ]
 _LIB.p2_corr.argtypes = [_D, _D, _SZ]
 _LIB.p2_corr.restype = ctypes.c_double
+_LIB.p2_group_median.argtypes = [_I, _D, _SZ, _I, _D]
+_LIB.p2_group_median.restype = ctypes.c_double
 
 
 def _d(seq):
@@ -73,3 +75,11 @@ def moving(xs, w):
     return list(out)
 def corr(x, y): return _LIB.p2_corr(_d(x), _d(y), len(x))
 def entropy(xs): return _LIB.p2_entropy(_i(xs), len(xs))
+def group_median(keys, vals):
+    kinds = sorted(set(keys))
+    cu = (ctypes.c_int * len(kinds))()
+    cm = (ctypes.c_double * len(kinds))()
+    m = int(_LIB.p2_group_median(_i(list(keys)), _d(list(vals)), len(keys), cu, cm))
+    uniq = list(cu)[:m]
+    meds = list(cm)[:m]
+    return dict(zip(uniq, meds))

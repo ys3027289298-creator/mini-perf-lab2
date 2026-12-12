@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdint.h>
 
 static int cmp_d(const void *a, const void *b) {
     double x = *(const double *)a, y = *(const double *)b;
@@ -419,25 +420,434 @@ double p2_group_max(const int *keys, const double *vals, size_t n, int *uniq, do
     return (double)m;
 }
 
-double p2_group_median(const int *keys, const double *vals, size_t n, int *uniq, double *meds) {
-    size_t m = 0;
-    int *u = (int *)malloc(n * sizeof(int));
-    size_t *cnt = (size_t *)calloc(n ? n : 1, sizeof(size_t));
-    double **bucket = (double **)calloc(n ? n : 1, sizeof(double *));
-    if (!u || !cnt || !bucket) { free(u); free(cnt); free(bucket); return 0.0; }
+/* ================= 组中位数：单趟窗口候选 + 精确选择 =================
+ *
+ * 旧实现为每组反复 realloc 造桶、再对整组 qsort，9 组 × 100 万要十秒级。
+ * 新实现按“键→组”映射把数据看成 m 条独立的列，核心是每个组只实际
+ * 搬一次性状窗口内的候选值：
+ *   1) 一趟扫键建组表（键域紧凑用直接映射、否则开址哈希），组顺序保持
+ *      每组键首次出现的次序，同趟计数；
+ *   2) 按位置等距抽 32 元一簇（约 6.5 万点）作样本，样本按 (组, 值)
+ *      排好后为每组取一个带余量的名次窗口 [lo, hi]——窗口边界都来自
+ *      样本真实值，不是猜测的桶边界；
+ *   3) 再做一趟全量扫描：每组精确计数“严格小于 lo”的个数 below，并把
+ *      落在 [lo, hi] 的值搬进候选缓冲；若这一窗口确实覆盖了第
+ *      floor((c-1)/2)、floor(c/2) 两个名次（below ≤ k1 ≤ k2 < below+候选数），
+ *      就在候选上做三路内省选择得到精确名次；
+ *   4) 窗口没盖住（分布极端偏斜）或样本太少时，回退到直方图定位或按组
+ *      物化 + 精确选择，任何回退都仍是精确值、不降级。
+ *
+ * 组内全等（min == max）、单元素组直接取该值；NaN 无法建立全序，走回退。
+ * 偶数长度取中间两数之和除以 2，与 p2_median 同式。
+ */
+
+static void gm_isort(double *a, size_t n) {
+    for (size_t i = 1; i < n; i++) {
+        double v = a[i];
+        size_t j = i;
+        while (j > 0 && a[j - 1] > v) { a[j] = a[j - 1]; j--; }
+        a[j] = v;
+    }
+}
+
+static void gm_swap(double *a, double *b) { double t = *a; *a = *b; *b = t; }
+
+/* 三路内省选择：返回第 k 小（0 基）。返回后 a[k] 为第 k 名，左侧均不大于
+ * 它、右侧均不小于它，因此可在 a+k+1 起继续求更高名次。 */
+static double gm_select(double *a, size_t n, size_t k) {
+    size_t lo = 0, hi = n;
+    size_t depth = 0;
+    for (size_t t = n; t > 1; t >>= 1) depth++;
+    depth = depth * 2 + 4;
+    while (hi - lo > 32) {
+        if (depth-- == 0) { gm_isort(a + lo, hi - lo); return a[k]; }
+        size_t m = lo + (hi - lo) / 2;
+        if (a[m] < a[lo]) gm_swap(&a[m], &a[lo]);
+        if (a[hi - 1] < a[lo]) gm_swap(&a[hi - 1], &a[lo]);
+        if (a[hi - 1] < a[m]) gm_swap(&a[hi - 1], &a[m]);
+        double p = a[m];
+        size_t lt = lo, gt = hi, i = lo;
+        while (i < gt) {
+            double v = a[i];
+            if (v < p) { gm_swap(&a[lt], &a[i]); lt++; i++; }
+            else if (v > p) { gt--; gm_swap(&a[i], &a[gt]); }
+            else i++;
+        }
+        if (k < lt) hi = lt;
+        else if (k < gt) return p;
+        else lo = gt;
+    }
+    gm_isort(a + lo, hi - lo);
+    return a[k];
+}
+
+/* 组表 */
+typedef struct { int key; int32_t gid; } gm_ent;
+
+typedef struct {
+    int hash;
+    int32_t *gid;
+    int64_t kmin;
+    uint64_t span;
+    gm_ent *h;
+    uint32_t hmask;
+    int *uniq;
+    size_t m, cap;
+    size_t *cnt;
+} gm_map;
+
+static inline uint32_t gm_hash(int key) {
+    uint64_t x = (uint64_t)(uint32_t)key;
+    x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33;
+    return (uint32_t)x;
+}
+
+static int gm_grow(gm_map *M) {
+    size_t nc = M->cap ? M->cap * 2 : 16;
+    int *nu = realloc(M->uniq, nc * sizeof(int));
+    if (!nu) return 0;
+    M->uniq = nu;
+    size_t *ncnt = realloc(M->cnt, nc * sizeof(size_t));
+    if (!ncnt) return 0;
+    M->cnt = ncnt;
+    M->cap = nc;
+    return 1;
+}
+
+static void gm_free(gm_map *M) {
+    free(M->gid); free(M->h); free(M->uniq); free(M->cnt);
+}
+
+/* 建组表并计数。成功返回 1，组顺序按首次出现。 */
+static int gm_build(gm_map *M, const int *keys, size_t n, int *uniq) {
+    memset(M, 0, sizeof *M);
+    M->cap = 16;
+    M->uniq = malloc(M->cap * sizeof(int));
+    M->cnt = malloc(M->cap * sizeof(size_t));
+    if (!M->uniq || !M->cnt) return 0;
+    int64_t mn = keys[0], mx = keys[0];
+    for (size_t i = 1; i < n; i++) {
+        int64_t k = keys[i];
+        if (k < mn) mn = k;
+        if (k > mx) mx = k;
+    }
+    uint64_t span = (uint64_t)(mx - mn) + 1;
+    if (span <= ((uint64_t)1 << 24) && span <= (uint64_t)64 * n + 256) {
+        M->gid = malloc((size_t)span * sizeof(int32_t));
+        if (!M->gid) return 0;
+        memset(M->gid, 0xff, (size_t)span * sizeof(int32_t));
+        M->kmin = mn;
+        M->span = span;
+        for (size_t i = 0; i < n; i++) {
+            int32_t b = (int32_t)((int64_t)keys[i] - mn);
+            int32_t g = M->gid[b];
+            if (g < 0) {
+                if (M->m == M->cap && !gm_grow(M)) return 0;
+                g = (int32_t)M->m++;
+                M->gid[b] = g;
+                M->uniq[g] = keys[i];
+                M->cnt[g] = 1;
+            } else {
+                M->cnt[g]++;
+            }
+        }
+    } else {
+        /* 开址哈希：装载率到 3/4 前先扩容重排，避免表满后线性探测死循环 */
+        uint32_t cap = 64;
+        M->h = malloc((size_t)cap * sizeof(gm_ent));
+        if (!M->h) return 0;
+        memset(M->h, 0xff, (size_t)cap * sizeof(gm_ent));
+        M->hmask = cap - 1;
+        M->m = 0;
+        for (size_t i = 0; i < n; i++) {
+            int key = keys[i];
+            /* 探测已有键 */
+            uint32_t j = gm_hash(key) & M->hmask;
+            int found = 0;
+            for (;;) {
+                if (M->h[j].gid < 0) break;
+                if (M->h[j].key == key) { M->cnt[M->h[j].gid]++; found = 1; break; }
+                j = (j + 1) & M->hmask;
+            }
+            if (found) continue;
+            if (M->m == M->cap && !gm_grow(M)) return 0;
+            /* 新键；若装载率会超 3/4，先扩容再插入 */
+            if ((uint64_t)(M->m + 1) * 4 > (uint64_t)cap * 3) {
+                uint32_t ncap = cap * 2;
+                if (ncap < cap || cap >= (1u << 27)) return 0;
+                gm_ent *nh = malloc((size_t)ncap * sizeof(gm_ent));
+                if (!nh) return 0;
+                memset(nh, 0xff, (size_t)ncap * sizeof(gm_ent));
+                uint32_t nmask = ncap - 1;
+                for (uint32_t t = 0; t < cap; t++) {
+                    if (M->h[t].gid < 0) continue;
+                    uint32_t q = gm_hash(M->h[t].key) & nmask;
+                    while (nh[q].gid >= 0) q = (q + 1) & nmask;
+                    nh[q] = M->h[t];
+                }
+                free(M->h);
+                M->h = nh;
+                cap = ncap;
+                M->hmask = nmask;
+                j = gm_hash(key) & M->hmask;
+                while (M->h[j].gid >= 0) j = (j + 1) & M->hmask;
+            }
+            M->h[j].key = key;
+            M->h[j].gid = (int32_t)M->m;
+            M->uniq[M->m] = key;
+            M->cnt[M->m] = 1;
+            M->m++;
+        }
+        M->hash = 1;
+    }
+    for (size_t g = 0; g < M->m; g++) uniq[g] = M->uniq[g];
+    return 1;
+}
+
+static inline int32_t gm_lookup(gm_map *M, int key) {
+    if (!M->hash) return M->gid[(size_t)((int64_t)key - M->kmin)];
+    uint32_t j = gm_hash(key) & M->hmask;
+    for (;;) {
+        if (M->h[j].gid < 0) return -1;
+        if (M->h[j].key == key) return M->h[j].gid;
+        j = (j + 1) & M->hmask;
+    }
+}
+
+/* 回退：按组物化后逐组精确选择 */
+static int gm_slow(gm_map *M, const int *keys, const double *vals, size_t n,
+                   double *meds) {
+    size_t m = M->m;
+    size_t *start = malloc((m + 1) * sizeof(size_t));
+    double *buf = malloc((n ? n : 1) * sizeof(double));
+    size_t *cur = malloc((m ? m : 1) * sizeof(size_t));
+    if (!start || !buf || !cur) { free(start); free(buf); free(cur); return 0; }
+    start[0] = 0;
+    for (size_t g = 0; g < m; g++) start[g + 1] = start[g] + M->cnt[g];
+    memcpy(cur, start, m * sizeof(size_t));
     for (size_t i = 0; i < n; i++) {
-        size_t f = m;
-        for (size_t j = 0; j < m; j++) if (u[j] == keys[i]) { f = j; break; }
-        if (f == m) { u[m] = keys[i]; cnt[m] = 0; bucket[m] = 0; m++; }
-        bucket[f] = (double *)realloc(bucket[f], (cnt[f] + 1) * sizeof(double));
-        if (bucket[f]) bucket[f][cnt[f]++] = vals[i];
+        int32_t g = gm_lookup(M, keys[i]);
+        buf[cur[g]++] = vals[i];
     }
-    for (size_t j = 0; j < m; j++) {
-        uniq[j] = u[j];
-        meds[j] = bucket[j] ? p2_median(bucket[j], cnt[j]) : 0.0;
-        free(bucket[j]);
+    size_t maxc = 0;
+    for (size_t g = 0; g < m; g++) if (M->cnt[g] > maxc) maxc = M->cnt[g];
+    double *w = malloc((maxc ? maxc : 1) * sizeof(double));
+    if (!w) { free(start); free(buf); free(cur); return 0; }
+    for (size_t g = 0; g < m; g++) {
+        size_t c = M->cnt[g];
+        double *b = buf + start[g];
+        if (c == 0) { meds[g] = 0.0; continue; }
+        double gmn = b[0], gmx = b[0];
+        for (size_t i = 1; i < c; i++) {
+            if (b[i] < gmn) gmn = b[i];
+            if (b[i] > gmx) gmx = b[i];
+        }
+        if (gmn == gmx) { meds[g] = gmn; continue; }
+        size_t k1 = (c - 1) / 2, k2 = c / 2;
+        memcpy(w, b, c * sizeof(double));
+        double lo = gm_select(w, c, k1);
+        if (k1 == k2) { meds[g] = lo; continue; }
+        double hi = gm_select(w + k1 + 1, c - k1 - 1, k2 - k1 - 1);
+        meds[g] = (lo + hi) / 2.0;
     }
-    free(u); free(cnt); free(bucket);
+    free(w); free(start); free(buf); free(cur);
+    return 1;
+}
+
+double p2_group_median(const int *keys, const double *vals, size_t n,
+                       int *uniq, double *meds) {
+    if (!keys || !vals || !uniq || !meds) return 0.0;
+    if (n == 0) return 0.0;
+
+    gm_map M;
+    if (!gm_build(&M, keys, n, uniq)) { gm_free(&M); return 0.0; }
+    size_t m = M.m;
+    if (m == 0) { gm_free(&M); return 0.0; }
+    if (m == 1) {
+        /* 单组：整份即该组，避免任何分组开销 */
+        double *w = malloc(n * sizeof(double));
+        if (!w) { gm_free(&M); return 0.0; }
+        double mn = vals[0], mx = vals[0];
+        for (size_t i = 1; i < n; i++) {
+            if (vals[i] < mn) mn = vals[i];
+            if (vals[i] > mx) mx = vals[i];
+        }
+        if (mn == mx) meds[0] = mn;
+        else {
+            size_t k1 = (n - 1) / 2, k2 = n / 2;
+            memcpy(w, vals, n * sizeof(double));
+            double lo = gm_select(w, n, k1);
+            if (k1 == k2) meds[0] = lo;
+            else {
+                double hi = gm_select(w + k1 + 1, n - k1 - 1, k2 - k1 - 1);
+                meds[0] = (lo + hi) / 2.0;
+            }
+        }
+        free(w);
+        gm_free(&M);
+        return 1.0;
+    }
+
+    /* 样本：等距 32 元一簇，约 64K 点 */
+    enum { GM_RUN = 32 };
+    size_t nruns = 65536 / GM_RUN;
+    if (nruns < 1) nruns = 1;
+    if (nruns > n / GM_RUN + 1) nruns = n / GM_RUN + 1;
+    size_t smax = nruns * GM_RUN;
+    int32_t *sg = malloc(smax * sizeof(int32_t));
+    double *sv = malloc(smax * sizeof(double));
+    size_t *sstart = calloc(m + 1, sizeof(size_t));
+    double *ssorted = malloc((smax ? smax : 1) * sizeof(double));
+    size_t *scur = malloc((m ? m : 1) * sizeof(size_t));
+    int sparse_ok = sg && sv && sstart && ssorted && scur;
+    size_t sc = 0;
+    if (sparse_ok) {
+        for (size_t r = 0; r < nruns; r++) {
+            size_t base = (size_t)(((uint64_t)r * n) / nruns);
+            size_t lim = base + GM_RUN;
+            if (lim > n) lim = n;
+            for (size_t i = base; i < lim; i++) {
+                double v = vals[i];
+                if (v != v) continue;              /* NaN：样本里跳过 */
+                int32_t g = gm_lookup(&M, keys[i]);
+                sg[sc] = g;
+                sv[sc] = v;
+                sc++;
+            }
+        }
+        for (size_t i = 0; i < sc; i++) sstart[sg[i] + 1]++;
+        for (size_t g = 0; g < m; g++) sstart[g + 1] += sstart[g];
+        memcpy(scur, sstart, m * sizeof(size_t));
+        for (size_t i = 0; i < sc; i++) ssorted[scur[sg[i]]++] = sv[i];
+        for (size_t g = 0; g < m; g++) {
+            size_t c = sstart[g + 1] - sstart[g];
+            if (c > 1) qsort(ssorted + sstart[g], c, sizeof(double), cmp_d);
+        }
+    }
+    free(sg); free(sv); free(scur);
+    if (!sparse_ok) {
+        free(sstart); free(ssorted);
+        int r = gm_slow(&M, keys, vals, n, meds);
+        gm_free(&M);
+        return r ? (double)m : 0.0;
+    }
+
+    /* 每组窗口 [lo, hi]，容量预留 4 倍期望 + 64；期望候选总量受 n 约束 */
+    double *wlo = malloc(m * sizeof(double));
+    double *whi = malloc(m * sizeof(double));
+    size_t *below = malloc(m * sizeof(size_t));
+    size_t *ccap = malloc(m * sizeof(size_t));
+    size_t *ccur = malloc(m * sizeof(size_t));
+    double **cbuf = malloc(m * sizeof(double *));
+    int win_ok = wlo && whi && below && ccap && ccur && cbuf;
+    size_t total_cap = 0;
+    if (win_ok) {
+        for (size_t g = 0; g < m; g++) {
+            size_t c = M.cnt[g];
+            size_t s0 = sstart[g], sn = sstart[g + 1] - s0;
+            if (c < 2 || sn < 64) { win_ok = 0; break; }
+            size_t k1 = (c - 1) / 2, k2 = c / 2;
+            size_t slack = c / 32 + 64;
+            double r1 = ((double)k1 - (double)slack) * (double)(sn - 1) / (double)c;
+            double r2 = ((double)k2 + (double)slack) * (double)(sn - 1) / (double)c;
+            long i1 = (long)r1, i2 = (long)r2;
+            if (i1 < 0) i1 = 0;
+            if (i2 < 0) i2 = 0;
+            if (i2 >= (long)sn) i2 = (long)sn - 1;
+            if (i1 > i2) i1 = i2;
+            wlo[g] = ssorted[s0 + i1];
+            whi[g] = ssorted[s0 + i2];
+            size_t est = (size_t)((double)c * (double)(i2 - i1 + 1) / (double)sn);
+            size_t cap = est * 4 + 64;
+            if (cap > c) cap = c;
+            ccap[g] = cap;
+            total_cap += cap;
+        }
+    }
+    free(sstart); free(ssorted);
+    if (!win_ok) {
+        free(wlo); free(whi); free(below); free(ccap); free(ccur); free(cbuf);
+        int r = gm_slow(&M, keys, vals, n, meds);
+        gm_free(&M);
+        return r ? (double)m : 0.0;
+    }
+    double *arena = malloc((total_cap ? total_cap : 1) * sizeof(double));
+    if (!arena) {
+        free(wlo); free(whi); free(below); free(ccap); free(ccur); free(cbuf);
+        int r = gm_slow(&M, keys, vals, n, meds);
+        gm_free(&M);
+        return r ? (double)m : 0.0;
+    }
+    size_t o = 0;
+    for (size_t g = 0; g < m; g++) { cbuf[g] = arena + o; o += ccap[g]; }
+
+    /* 单趟全量：精确 below + 收集窗口内候选 */
+    for (size_t g = 0; g < m; g++) { below[g] = 0; ccur[g] = 0; }
+    int overflow = 0, nan_seen = 0;
+    if (!M.hash) {
+        const int32_t *gid = M.gid;
+        int64_t kmin = M.kmin;
+        for (size_t i = 0; i < n; i++) {
+            unsigned g = (unsigned)gid[(size_t)((int64_t)keys[i] - kmin)];
+            double v = vals[i];
+            if (v != v) { nan_seen = 1; break; }
+            if (v < wlo[g]) below[g]++;
+            else if (v <= whi[g]) {
+                if (ccur[g] < ccap[g]) cbuf[g][ccur[g]++] = v;
+                else { overflow = 1; break; }
+            }
+        }
+    } else {
+        for (size_t i = 0; i < n; i++) {
+            unsigned g = (unsigned)gm_lookup(&M, keys[i]);
+            double v = vals[i];
+            if (v != v) { nan_seen = 1; break; }
+            if (v < wlo[g]) below[g]++;
+            else if (v <= whi[g]) {
+                if (ccur[g] < ccap[g]) cbuf[g][ccur[g]++] = v;
+                else { overflow = 1; break; }
+            }
+        }
+    }
+    int okwin = !overflow && !nan_seen;
+    if (okwin) {
+        for (size_t g = 0; g < m; g++) {
+            size_t c = M.cnt[g];
+            size_t k1 = (c - 1) / 2, k2 = c / 2;
+            if (!(below[g] <= k1 && k2 < below[g] + ccur[g])) { okwin = 0; break; }
+        }
+    }
+    if (okwin) {
+        double *w = malloc((n ? n : 1) * sizeof(double));
+        if (!w) okwin = 0;
+        if (okwin) {
+            for (size_t g = 0; g < m; g++) {
+                size_t c = M.cnt[g];
+                size_t k1 = (c - 1) / 2, k2 = c / 2;
+                size_t base = below[g];
+                double *b = cbuf[g];
+                size_t cc = ccur[g];
+                if (c == 0) { meds[g] = 0.0; continue; }
+                if (cc == 1) { meds[g] = b[0]; continue; }
+                memcpy(w, b, cc * sizeof(double));
+                double lo = gm_select(w, cc, k1 - base);
+                if (k1 == k2) { meds[g] = lo; continue; }
+                double hi = gm_select(w + (k1 - base) + 1,
+                                      cc - (k1 - base) - 1,
+                                      (k2 - base) - (k1 - base) - 1);
+                meds[g] = (lo + hi) / 2.0;
+            }
+        }
+        free(w);
+    }
+    free(arena); free(wlo); free(whi); free(below); free(ccap); free(ccur);
+    free(cbuf);
+    if (!okwin) {
+        int r = gm_slow(&M, keys, vals, n, meds);
+        gm_free(&M);
+        return r ? (double)m : 0.0;
+    }
+    gm_free(&M);
     return (double)m;
 }
 
