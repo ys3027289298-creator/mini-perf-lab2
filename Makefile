@@ -1,5 +1,5 @@
 CC ?= gcc
-BASE ?= -D_POSIX_C_SOURCE=200809L -std=c11 -Wall -Wextra -Iinclude -g -O2 -fPIC
+BASE ?= -D_POSIX_C_SOURCE=200809L -std=c11 -Wall -Wextra -Iinclude -g -O2 -fPIC -pthread
 MODE ?= plain
 ifeq ($(MODE),asan)
 SAN := -fsanitize=address,undefined -fno-omit-frame-pointer

@@ -43,6 +43,8 @@ _LIB.p2_moving_avg.restype = None
 _LIB.p2_corr.argtypes = [_D, _SZ and _D, _SZ]
 _LIB.p2_corr.argtypes = [_D, _D, _SZ]
 _LIB.p2_corr.restype = ctypes.c_double
+_LIB.p2_diff.argtypes = [_D, _SZ, _D]
+_LIB.p2_diff.restype = None
 
 
 def _d(seq):
@@ -73,3 +75,10 @@ def moving(xs, w):
     return list(out)
 def corr(x, y): return _LIB.p2_corr(_d(x), _d(y), len(x))
 def entropy(xs): return _LIB.p2_entropy(_i(xs), len(xs))
+def diff(xs):
+    n = len(xs)
+    if n < 2:
+        return []
+    out = (ctypes.c_double * (n - 1))()  # 恰好 n-1 个，零初始化
+    _LIB.p2_diff(_d(xs), n, out)
+    return list(out)

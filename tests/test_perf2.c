@@ -42,5 +42,20 @@ int main(void) {
     printf("entropy %.3f\n", p2_entropy(iv, 10));
     printf("skew %.4f (expect 0)\n", p2_skewness(v, 10));
     printf("zmax %.4f\n", p2_zscore_max(v, 10));
+
+    /* 逐项差：n 个数差出 n-1 个 */
+    double df[9];
+    p2_diff(v, 10, df);
+    int ok = 1;
+    for (int i = 0; i < 9; i++) if (df[i] != 1.0) ok = 0;
+    printf("diff 递增序列全为 1: %s\n", ok ? "yes" : "NO");
+    double eq[5] = {7, 7, 7, 7, 7}, deq[4];
+    p2_diff(eq, 5, deq);
+    ok = 1;
+    for (int i = 0; i < 4; i++) if (deq[i] != 0.0) ok = 0;
+    printf("diff 全相同全为 0: %s\n", ok ? "yes" : "NO");
+    double one[1] = {42}, done[1] = {-1};
+    p2_diff(one, 1, done);
+    printf("diff 单个数不写 out: %s\n", done[0] == -1 ? "yes" : "NO");
     return 0;
 }
