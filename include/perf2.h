@@ -66,6 +66,7 @@ double p2_spearman(const double *x, const double *y, size_t n);
 double p2_kendall(const double *x, const double *y, size_t n);
 double p2_r2(const double *x, const double *y, size_t n);
 void   p2_linear_fit(const double *x, const double *y, size_t n, double *slope, double *intercept);
+void   p2_linear_fit_ref(const double *x, const double *y, size_t n, double *slope, double *intercept); /* 高精度参考，仅供测试 */
 
 /* ---- 第二批：分布与检验 ---- */
 void   p2_cdf(const double *a, size_t n, double *out);

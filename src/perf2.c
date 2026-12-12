@@ -523,15 +523,71 @@ double p2_r2(const double *x, const double *y, size_t n) {
     return r * r;
 }
 
+/* 一元线性拟合 y = slope*x + intercept（最小二乘）。
+ *
+ * 两趟中心化：第一趟求两列均值，第二趟累加中心化后的 Sxx/Sxy。
+ * 中心化是数值正确的关键——直接用 Σx²、Σxy 的单趟原始求和在大基数小波动
+ * 场景会因灾难性抵消把斜率符号都算反（两批一起涨却得到负/错斜率）。
+ * 每趟用 4 条独立浮点累加器打破串行依赖、供编译器自动向量化；
+ * tail 按 n%4 分块边界处理，n 不被 4 整除也不会越界。零堆分配，O(n)。
+ */
 void p2_linear_fit(const double *x, const double *y, size_t n, double *slope, double *intercept) {
-    double mx = p2_mean(x, n), my = p2_mean(y, n);
-    double sxy = 0, sxx = 0;
+    if (n == 0) {
+        if (slope) *slope = 0.0;
+        if (intercept) *intercept = 0.0;
+        return;
+    }
+    double sx0 = 0, sx1 = 0, sx2 = 0, sx3 = 0;
+    double sy0 = 0, sy1 = 0, sy2 = 0, sy3 = 0;
+    size_t i = 0, lim = n - (n % 4);
+    for (; i < lim; i += 4) {
+        sx0 += x[i];     sx1 += x[i + 1]; sx2 += x[i + 2]; sx3 += x[i + 3];
+        sy0 += y[i];     sy1 += y[i + 1]; sy2 += y[i + 2]; sy3 += y[i + 3];
+    }
+    for (; i < n; i++) { sx0 += x[i]; sy0 += y[i]; }
+    double mx = ((sx0 + sx1) + (sx2 + sx3)) / (double)n;
+    double my = ((sy0 + sy1) + (sy2 + sy3)) / (double)n;
+
+    double q0 = 0, q1 = 0, q2 = 0, q3 = 0;   /* Sxx 四路 */
+    double r0 = 0, r1 = 0, r2 = 0, r3 = 0;   /* Sxy 四路 */
+    i = 0;
+    for (; i < lim; i += 4) {
+        double d0 = x[i] - mx,     d1 = x[i + 1] - mx;
+        double d2 = x[i + 2] - mx, d3 = x[i + 3] - mx;
+        double e0 = y[i] - my,     e1 = y[i + 1] - my;
+        double e2 = y[i + 2] - my, e3 = y[i + 3] - my;
+        q0 += d0 * d0; q1 += d1 * d1; q2 += d2 * d2; q3 += d3 * d3;
+        r0 += d0 * e0; r1 += d1 * e1; r2 += d2 * e2; r3 += d3 * e3;
+    }
+    for (; i < n; i++) {
+        double d = x[i] - mx;
+        q0 += d * d;
+        r0 += d * (y[i] - my);
+    }
+    double sxx = ((q0 + q1) + (q2 + q3));
+    double sxy = ((r0 + r1) + (r2 + r3));
+    double b = (sxx != 0.0) ? sxy / sxx : 0.0;
+    if (slope) *slope = b;
+    if (intercept) *intercept = my - b * mx;
+}
+
+/* 高精度参考：朴素两趟，单累加器，仅供测试对照真值，不参与性能路径。 */
+void p2_linear_fit_ref(const double *x, const double *y, size_t n,
+                       double *slope, double *intercept) {
+    if (n == 0) {
+        if (slope) *slope = 0.0;
+        if (intercept) *intercept = 0.0;
+        return;
+    }
+    double sx = 0, sy = 0;
+    for (size_t i = 0; i < n; i++) { sx += x[i]; sy += y[i]; }
+    double mx = sx / (double)n, my = sy / (double)n, sxy = 0, sxx = 0;
     for (size_t i = 0; i < n; i++) {
         double dx = x[i] - mx;
         sxy += dx * (y[i] - my);
         sxx += dx * dx;
     }
-    double b = sxx ? sxy / sxx : 0.0;
+    double b = (sxx != 0.0) ? sxy / sxx : 0.0;
     if (slope) *slope = b;
     if (intercept) *intercept = my - b * mx;
 }
