@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdint.h>
 
 static int cmp_d(const void *a, const void *b) {
     double x = *(const double *)a, y = *(const double *)b;
@@ -397,14 +398,132 @@ void p2_cummax(const double *a, size_t n, double *out) {
     for (size_t i = 0; i < n; i++) { if (i == 0 || a[i] > m) m = a[i]; out[i] = m; }
 }
 
+/* 分组最小值。
+ *
+ * 契约：keys[i] 是组号（任意 int），vals[i] 是该元素的值；
+ * uniq[0..m-1] 按各键首次出现的顺序写入，mins[g] 是第 g 个组的组内最小值；
+ * 返回组数 m。调用方提供的 uniq/mins 至少要有 n 个元素的容量。
+ *
+ * 实现为两条单遍聚合路径，每个结果只写它自己被分配的槽位，
+ * 不按“第几个组”做任何固定偏移或跨步写入，因此组大小不均、
+ * 组号稀疏或组数变化都不会把别的组的值串到当前槽：
+ *
+ *  1) 键的取值跨度 span = kmax-kmin 不超过 n（紧凑组号，如 0..7、
+ *     0..n-1）时，用 span+1 项的直接槽位表，表项存“槽位+1”，
+ *     0 表示未见；每元素只有顺序读 + 一次表访问。八百万 / 八组时
+ *     表只有几十字节，全部落在 L1。
+ *  2) 键散布在整个 int 域时，用初值 16、容量翻倍的开放寻址哈希，
+ *     负载因子上限 70%，均摊 O(n)，m 从 1 到 n 都正确。
+ *
+ * 新组的初值取该组第一个元素的值，之后只在更小的时候更新，
+ * 所以单元素组、组内全相等、只有一个组等退化情形天然成立。 */
 double p2_group_min(const int *keys, const double *vals, size_t n, int *uniq, double *mins) {
+    if (n == 0) return 0.0;
+
+    /* 先顺序扫一遍键域跨度（仅一次连续读），据此选择直接表或哈希。
+     * 跨度必须在 uint32 模 2^32 算术里求（两个 int 的位 pattern 之差），
+     * 这样 INT_MIN..INT_MAX、跨 0x80000000 边界等情形都得到正确的
+     * 循环段长度；不能先零扩展到 uint64 再减，否则会下溢并让 +1 回绕。 */
+    int kmin = keys[0], kmax = keys[0];
+    for (size_t i = 1; i < n; i++) {
+        int k = keys[i];
+        if (k < kmin) kmin = k;
+        if (k > kmax) kmax = k;
+    }
+    uint32_t span32 = (uint32_t)kmax - (uint32_t)kmin;
+    uint64_t width64 = (uint64_t)span32 + 1;
+
+    if (width64 <= (uint64_t)n) {
+        size_t width = (size_t)width64;
+        size_t *slot_of = (size_t *)calloc(width, sizeof(size_t));
+        if (slot_of) {
+            size_t m = 0;
+            for (size_t i = 0; i < n; i++) {
+                size_t idx = (size_t)((uint32_t)keys[i] - (uint32_t)kmin);
+                size_t tag = slot_of[idx];
+                if (tag == 0) {
+                    slot_of[idx] = m + 1;
+                    uniq[m] = keys[i];
+                    mins[m] = vals[i];
+                    m++;
+                } else {
+                    size_t g = tag - 1;
+                    if (vals[i] < mins[g]) mins[g] = vals[i];
+                }
+            }
+            free(slot_of);
+            return (double)m;
+        }
+        /* 大表分配失败则落入哈希路径，保证语义不丢。 */
+    }
+
+    /* 稀疏键路径：开放寻址线性探测哈希。hslot[p] == (size_t)-1 为空槽。 */
+    size_t cap = 16;
+    int *hkey = (int *)malloc(cap * sizeof(int));
+    size_t *hslot = (size_t *)malloc(cap * sizeof(size_t));
+    if (!hkey || !hslot) { free(hkey); free(hslot); return 0.0; }
+    memset(hslot, 0xff, cap * sizeof(size_t));
+
     size_t m = 0;
     for (size_t i = 0; i < n; i++) {
-        size_t f = m;
-        for (size_t j = 0; j < m; j++) if (uniq[j] == keys[i]) { f = j; break; }
-        if (f == m) { uniq[m] = keys[i]; mins[m] = vals[i]; m++; }
-        else if (vals[i] < mins[f]) mins[f] = vals[i];
+        int k = keys[i];
+        uint32_t h = (uint32_t)k * 0x9e3779b9u;
+        h ^= h >> 16;
+        h *= 0x85ebca6bu;
+        h ^= h >> 13;
+        size_t mask = cap - 1;
+        size_t p = (size_t)(h & (uint32_t)mask);
+        while (hslot[p] != (size_t)-1 && hkey[p] != k)
+            p = (p + 1) & mask;
+
+        if (hslot[p] != (size_t)-1) {
+            size_t g = hslot[p];
+            if (vals[i] < mins[g]) mins[g] = vals[i];
+            continue;
+        }
+
+        /* 新键：插入后负载超过 70% 就翻倍并整体重哈希。 */
+        if ((m + 1) * 10 > cap * 7) {
+            size_t ncap = cap * 2;
+            int *nk = (int *)malloc(ncap * sizeof(int));
+            size_t *ns = (size_t *)malloc(ncap * sizeof(size_t));
+            if (!nk || !ns) { free(nk); free(ns); free(hkey); free(hslot); return 0.0; }
+            memset(ns, 0xff, ncap * sizeof(size_t));
+            size_t nmask = ncap - 1;
+            for (size_t q = 0; q < cap; q++) {
+                if (hslot[q] == (size_t)-1) continue;
+                uint32_t hh = (uint32_t)hkey[q] * 0x9e3779b9u;
+                hh ^= hh >> 16;
+                hh *= 0x85ebca6bu;
+                hh ^= hh >> 13;
+                size_t np = (size_t)(hh & (uint32_t)nmask);
+                while (ns[np] != (size_t)-1) np = (np + 1) & nmask;
+                nk[np] = hkey[q];
+                ns[np] = hslot[q];
+            }
+            free(hkey);
+            free(hslot);
+            hkey = nk;
+            hslot = ns;
+            cap = ncap;
+            mask = cap - 1;
+            h = (uint32_t)k * 0x9e3779b9u;
+            h ^= h >> 16;
+            h *= 0x85ebca6bu;
+            h ^= h >> 13;
+            p = (size_t)(h & (uint32_t)mask);
+            while (hslot[p] != (size_t)-1 && hkey[p] != k)
+                p = (p + 1) & mask;
+        }
+
+        hkey[p] = k;
+        hslot[p] = m;
+        uniq[m] = k;
+        mins[m] = vals[i];
+        m++;
     }
+    free(hkey);
+    free(hslot);
     return (double)m;
 }
 

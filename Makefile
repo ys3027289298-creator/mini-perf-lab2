@@ -9,7 +9,7 @@ endif
 CFLAGS := $(BASE) $(SAN)
 LDFLAGS := $(SAN)
 
-all: build/$(MODE)/libperf2.so build/$(MODE)/test_perf2
+all: build/$(MODE)/libperf2.so build/$(MODE)/test_perf2 build/$(MODE)/test_group_min build/$(MODE)/bench_group_min
 
 build/$(MODE):
 	mkdir -p build/$(MODE)
@@ -23,15 +23,32 @@ build/$(MODE)/libperf2.so: build/$(MODE)/perf2.o
 build/$(MODE)/test_perf2: tests/test_perf2.c build/$(MODE)/perf2.o | build/$(MODE)
 	$(CC) $(CFLAGS) $< build/$(MODE)/perf2.o $(LDFLAGS) -lm -o $@
 
+build/$(MODE)/test_group_min: tests/test_group_min.c build/$(MODE)/perf2.o | build/$(MODE)
+	$(CC) $(CFLAGS) $< build/$(MODE)/perf2.o $(LDFLAGS) -lm -o $@
+
+build/$(MODE)/bench_group_min: bench/bench_group_min.c build/$(MODE)/perf2.o | build/$(MODE)
+	$(CC) $(CFLAGS) $< build/$(MODE)/perf2.o $(LDFLAGS) -lm -o $@
+
 test: all
 	./build/$(MODE)/test_perf2
+	./build/$(MODE)/test_group_min
+
+test-py-group: all
+	python3 -I tests/test_group_min.py
 
 bench: all
 	python3 bench/bench.py
+	python3 -I bench/bench_group_min.py
+
+bench-group: all build/$(MODE)/bench_group_min
+	python3 -I bench/bench_group_min.py
+	./build/$(MODE)/bench_group_min
+
+verify-group: test test-py-group bench-group
 
 clean:
 	rm -rf build
 
 -include $(wildcard build/*/*.d)
 
-.PHONY: all test bench clean
+.PHONY: all test test-py-group bench bench-group verify-group clean
