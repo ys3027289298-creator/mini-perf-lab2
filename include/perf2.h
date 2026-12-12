@@ -56,6 +56,7 @@ void   p2_cummax(const double *a, size_t n, double *out);
 /* ---- 第二批：组聚合 ---- */
 double p2_group_min(const int *keys, const double *vals, size_t n, int *uniq, double *mins);
 double p2_group_max(const int *keys, const double *vals, size_t n, int *uniq, double *maxs);
+double p2_group_max_ref(const int *keys, const double *vals, size_t n, int *uniq, double *maxs);
 double p2_group_median(const int *keys, const double *vals, size_t n, int *uniq, double *meds);
 double p2_group_var(const int *keys, const double *vals, size_t n, int *uniq, double *vars);
 double p2_group_rank(const int *keys, const double *vals, size_t n, int *uniq, size_t *ranks);
