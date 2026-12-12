@@ -1,6 +1,7 @@
 #include "perf2.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #include <math.h>
 
 static int cmp_d(const void *a, const void *b) {
@@ -610,28 +611,196 @@ size_t p2_reservoir_sample(const int *a, size_t n, int *out, size_t k, unsigned 
     return k;
 }
 
-size_t p2_stratified_sample(const int *keys, size_t n, int *out, size_t k, unsigned seed) {
-    size_t m = 0;
-    int *u = (int *)malloc(n * sizeof(int));
-    size_t *c = (size_t *)calloc(n ? n : 1, sizeof(size_t));
-    if (!u || !c) { free(u); free(c); return 0; }
-    for (size_t i = 0; i < n; i++) {
-        size_t f = m;
-        for (size_t j = 0; j < m; j++) if (u[j] == keys[i]) { f = j; break; }
-        if (f == m) { u[m] = keys[i]; c[m] = 0; m++; }
-        c[f]++;
+/* ---- 分层抽样 ---- */
+
+/* splitmix64：确定性 64 位混合 PRNG。同一种子序列逐位可复现，不同种子
+ * 彼此不相关；用作输出顺序的洗牌源（旧 LCG 低位周期短、按 n 取模有偏）。 */
+static uint64_t p2_strat_rng(uint64_t *s) {
+    uint64_t z = (*s += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+/* Fisher–Yates 确定性洗牌：只重排 out[0..k) 的顺序，不改变各层计数。
+ * [0,bound) 用 Lemire 乘取高位，取模偏差低于 2^-64。 */
+static void p2_strat_shuffle(int *a, size_t k, unsigned seed) {
+    if (k <= 1) return;
+    uint64_t s = (uint64_t)seed + 0x9E3779B97F4A7C15ull;
+    for (size_t i = k - 1; i > 0; i--) {
+        uint64_t r = (uint64_t)((unsigned __int128)p2_strat_rng(&s) *
+                                (uint64_t)(i + 1) >> 64);
+        size_t j = (size_t)r;
+        int tmp = a[i];
+        a[i] = a[j];
+        a[j] = tmp;
     }
-    unsigned s = seed;
-    size_t got = 0;
-    for (size_t g = 0; g < m && got < k; g++) {
-        size_t take = c[g] * k / n;
-        if (take == 0) take = 1;
-        for (size_t r = 0; r < take && got < k; r++) {
-            size_t idx = (size_t)((s = s * 1103515245u + 12345u) % (unsigned)n);
-            out[got++] = keys[idx];
+}
+
+typedef struct {
+    size_t rem;   /* k*c_g 除以 n 的余数，最大余数法据此排序 */
+    size_t g;     /* 层号（按首次出现顺序）；余数并列时按层号升序 */
+} p2_rem_t;
+
+static int p2_cmp_rem_desc(const void *a, const void *b) {
+    const p2_rem_t *x = (const p2_rem_t *)a;
+    const p2_rem_t *y = (const p2_rem_t *)b;
+    if (x->rem != y->rem) return x->rem < y->rem ? 1 : -1;
+    return (x->g > y->g) - (x->g < y->g);
+}
+
+/* 分层抽样：
+ *   层 = keys 中不同的取值，层号按首次出现顺序（与 p2_group_count 一致）；
+ *   第 g 层人数 c_g，总体占比 c_g/n。
+ *
+ *   配额用最大余数法（Hamilton）：先取 q_g = floor(k*c_g/n)，剩余名额按
+ *   余数 k*c_g mod n 从大到小补（并列按层号升序）。于是 sum q_g == k，
+ *   且 |q_g - k*c_g/n| < 1，各层样本占比与总体占比之差 < 1/k
+ *   （k=1000 时 < 0.1 个百分点，满足 <= 1 个百分点的硬指标）。
+ *   当 k >= 层数时若有极小层配额为 0，从当前名额最多的层逐一座位调拨，
+ *   保证每层至少 1 个（层数不变），调拨后总数仍恰为 k。
+ *
+ *   同一层内键值完全相同，按层把该层键写 q_g 次即得到正确的样本多重集；
+ *   最后用种子驱动的 Fisher–Yates 把输出确定性打乱：同一种子两次调用逐位
+ *   相同，不同种子只改变顺序、不改变各层计数。
+ *
+ *   k == n 时原样返回整份输入（普查）；k > n 时按有放回配额处理，仍返回 k。
+ *   复杂度 O(n + m log m + k)，额外空间 O(n + m)。 */
+size_t p2_stratified_sample(const int *keys, size_t n, int *out, size_t k, unsigned seed) {
+    if (keys == NULL || out == NULL || n == 0 || k == 0) return 0;
+    if (k == n) {
+        memcpy(out, keys, n * sizeof(int));
+        return n;
+    }
+
+    /* 1. 一趟分层计数：层表 uniq/cnt 与开址哈希表都从 16 起按需翻倍
+     *    （哈希线性探测，装载率 <= 0.7），键映到首次出现层号，期望 O(n)。
+     *    层数少时所有缓冲都很小（走 brk，无 mmap 抖动）；层多时才放大。 */
+    size_t ucap = 16;
+    size_t hcap = 16;
+    int *uniq = (int *)malloc(ucap * sizeof(int));
+    size_t *cnt = (size_t *)malloc(ucap * sizeof(size_t));
+    int *hkey = (int *)malloc(hcap * sizeof(int));
+    int *hval = (int *)calloc(hcap, sizeof(int));   /* 0=空槽，否则存层号+1 */
+    if (!uniq || !cnt || !hkey || !hval) {
+        free(uniq); free(cnt); free(hkey); free(hval);
+        return 0;
+    }
+
+    size_t m = 0;
+    for (size_t i = 0; i < n; i++) {
+        int key = keys[i];
+        size_t mask = hcap - 1;
+        size_t pos = (size_t)((uint32_t)key * 2654435761u) & mask;
+        while (hval[pos] != 0 && hkey[pos] != key)
+            pos = (pos + 1) & mask;
+        if (hval[pos] != 0) {
+            cnt[(size_t)hval[pos] - 1]++;
+            continue;
+        }
+
+        /* 新层：先扩容层表。 */
+        if (m == ucap) {
+            size_t nuc = ucap * 2;
+            int *nu = (int *)realloc(uniq, nuc * sizeof(int));
+            if (!nu) {
+                free(cnt); free(hkey); free(hval); free(uniq);
+                return 0;
+            }
+            uniq = nu;
+            size_t *nc = (size_t *)realloc(cnt, nuc * sizeof(size_t));
+            if (!nc) {
+                free(uniq); free(cnt); free(hkey); free(hval);
+                return 0;
+            }
+            cnt = nc; ucap = nuc;
+        }
+
+        /* 新层：投影装载率将超过 0.7 时哈希翻倍并迁入已有层。 */
+        if ((m + 1) * 10 > hcap * 7) {
+            size_t ncap = hcap * 2;
+            int *nk = (int *)malloc(ncap * sizeof(int));
+            int *nv = (int *)calloc(ncap, sizeof(int));
+            if (!nk || !nv) {
+                free(nk); free(nv); free(uniq); free(cnt); free(hkey); free(hval);
+                return 0;
+            }
+            size_t nmask = ncap - 1;
+            for (size_t t = 0; t < m; t++) {
+                size_t p = (size_t)((uint32_t)uniq[t] * 2654435761u) & nmask;
+                while (nv[p] != 0) p = (p + 1) & nmask;
+                nk[p] = uniq[t];
+                nv[p] = (int)(t + 1);
+            }
+            free(hkey); free(hval);
+            hkey = nk; hval = nv; hcap = ncap;
+            mask = nmask;
+            pos = (size_t)((uint32_t)key * 2654435761u) & mask;
+            while (hval[pos] != 0) pos = (pos + 1) & mask;
+        }
+
+        uniq[m] = key;
+        cnt[m] = 1;
+        hkey[pos] = key;
+        hval[pos] = (int)(m + 1);
+        m++;
+    }
+    free(hkey);
+    free(hval);
+
+    /* 2. 最大余数配额（全部整数运算，无浮点误差）。 */
+    size_t *q = (size_t *)malloc(m * sizeof(size_t));
+    p2_rem_t *rs = (p2_rem_t *)malloc(m * sizeof(p2_rem_t));
+    if (!q || !rs) {
+        free(q); free(rs); free(uniq); free(cnt);
+        return 0;
+    }
+    size_t assigned = 0;
+    for (size_t g = 0; g < m; g++) {
+        unsigned __int128 prod = (unsigned __int128)k * cnt[g];
+        q[g] = (size_t)(prod / n);
+        rs[g].rem = (size_t)(prod % n);
+        rs[g].g = g;
+        assigned += q[g];
+    }
+    size_t left = k - assigned;
+    if (left > 0) {
+        qsort(rs, m, sizeof(p2_rem_t), p2_cmp_rem_desc);
+        for (size_t i = 0; i < left && i < m; i++)
+            q[rs[i].g]++;
+    }
+    free(rs);
+
+    /* 3. 覆盖保证：k >= m 时每层至少 1 个。零配额层从当前名额最多的
+     *    层调拨一个座位；k >= m 且总数为 k 时必存在 q > 1 的捐层。 */
+    if (k >= m) {
+        for (size_t z = 0; z < m; z++) {
+            if (q[z] != 0) continue;
+            int found = 0;
+            size_t donor = 0;
+            for (size_t g = 0; g < m; g++) {
+                if (q[g] > 1 && (!found || q[g] > q[donor])) {
+                    donor = g;
+                    found = 1;
+                }
+            }
+            if (!found) continue;   /* 理论不可达：保持配额，总数仍为 k */
+            q[donor]--;
+            q[z] = 1;
         }
     }
-    free(u); free(c);
+
+    /* 4. 按层序写样本（同层键值相同），再做种子确定性洗牌。 */
+    size_t got = 0;
+    for (size_t g = 0; g < m; g++) {
+        for (size_t j = 0; j < q[g]; j++)
+            out[got++] = uniq[g];
+    }
+    free(q);
+    free(uniq);
+    free(cnt);
+
+    p2_strat_shuffle(out, got, seed);
     return got;
 }
 
