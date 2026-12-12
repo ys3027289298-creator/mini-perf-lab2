@@ -12,10 +12,66 @@ static int cmp_i(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
+/*
+ * 均值。
+ * 朴素的单累加器在 n 很大时有两个问题：
+ *   1. 溢出：累加和可能越过 DBL_MAX 变成 inf，inf/n 仍是 inf，
+ *      结果比最大值还大（数据里有一个极大值时最容易触发）；
+ *   2. 慢：浮点加法有 ~4 cycle 延迟，单累加器是一条串行依赖链，
+ *      一亿个数跑不满内存带宽。
+ * 做法：按 1024 一块，块内用 4 个独立累加器打破依赖链；块和只可能
+ * 溢出在极少数极端输入上，溢出时按块内最大绝对值缩放重算该块均值。
+ * 块均值按样本数加权合并，全程不产生超过输入量级的中间值。
+ */
+#define P2_MEAN_BLOCK 1024
 double p2_mean(const double *a, size_t n) {
-    double s = 0;
-    for (size_t i = 0; i < n; i++) s += a[i];
-    return n ? s / (double)n : 0.0;
+    if (n == 0) return 0.0;
+    double mean = 0.0;
+    size_t seen = 0;
+    for (size_t base = 0; base < n; base += P2_MEAN_BLOCK) {
+        size_t k = n - base;
+        if (k > P2_MEAN_BLOCK) k = P2_MEAN_BLOCK;
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        size_t j = 0;
+        for (; j + 4 <= k; j += 4) {
+            s0 += a[base + j];
+            s1 += a[base + j + 1];
+            s2 += a[base + j + 2];
+            s3 += a[base + j + 3];
+        }
+        double s = (s0 + s1) + (s2 + s3);
+        for (; j < k; j++) s += a[base + j];
+
+        double bm;
+        if (isfinite(s)) {
+            bm = s / (double)k;
+        } else {
+            /* 块和溢出：除以块内最大绝对值后各项 <= 1，缩放后的和不会溢出 */
+            double scale = fabs(a[base]);
+            for (size_t q = 1; q < k; q++) {
+                double v = fabs(a[base + q]);
+                if (v > scale) scale = v;
+            }
+            if (scale == 0.0) {
+                bm = 0.0;
+            } else {
+                double t = 0.0;
+                for (size_t q = 0; q < k; q++) t += a[base + q] / scale;
+                bm = (t / (double)k) * scale;
+            }
+        }
+
+        if (seen == 0) {
+            mean = bm;
+        } else {
+            double f = (double)k / (double)(seen + k);
+            double merged = mean + (bm - mean) * f;
+            if (!isfinite(merged)) merged = mean * (1.0 - f) + bm * f;
+            mean = merged;
+        }
+        seen += k;
+    }
+    return mean;
 }
 
 /* 方差：每算一个点都重新求一次均值 */
