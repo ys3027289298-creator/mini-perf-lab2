@@ -19,7 +19,7 @@ _I = ctypes.POINTER(ctypes.c_int)
 _SZ = ctypes.c_size_t
 _LG = ctypes.c_long
 
-for n in ("p2_mean", "p2_variance", "p2_median", "p2_entropy", "p2_skewness", "p2_zscore_max"):
+for n in ("p2_mean", "p2_variance", "p2_median", "p2_skewness", "p2_zscore_max"):
     getattr(_LIB, n).argtypes = [_D, _SZ]
     getattr(_LIB, n).restype = ctypes.c_double
 for n in ("p2_percentile",):
@@ -27,6 +27,8 @@ for n in ("p2_percentile",):
     getattr(_LIB, n).restype = ctypes.c_double
 _LIB.p2_mode.argtypes = [_I, _SZ]
 _LIB.p2_mode.restype = ctypes.c_double
+_LIB.p2_entropy.argtypes = [_I, _SZ]
+_LIB.p2_entropy.restype = ctypes.c_double
 for n in ("p2_sum_int", "p2_min_int", "p2_max_int"):
     getattr(_LIB, n).argtypes = [_I, _SZ]
     getattr(_LIB, n).restype = _LG
@@ -40,6 +42,10 @@ _LIB.p2_prefix_sum.argtypes = [_D, _SZ, _D]
 _LIB.p2_prefix_sum.restype = None
 _LIB.p2_moving_avg.argtypes = [_D, _SZ, _SZ, _D]
 _LIB.p2_moving_avg.restype = None
+_LIB.p2_moving_min.argtypes = [_D, _SZ, _SZ, _D]
+_LIB.p2_moving_min.restype = None
+_LIB.p2_moving_max.argtypes = [_D, _SZ, _SZ, _D]
+_LIB.p2_moving_max.restype = None
 _LIB.p2_corr.argtypes = [_D, _SZ and _D, _SZ]
 _LIB.p2_corr.argtypes = [_D, _D, _SZ]
 _LIB.p2_corr.restype = ctypes.c_double
@@ -47,6 +53,13 @@ _LIB.p2_corr.restype = ctypes.c_double
 
 def _d(seq):
     return (ctypes.c_double * len(seq))(*seq)
+
+
+def _d_fast(seq):
+    """列表转 c_double 数组：切片赋值在 C 层转换，比逐个位置参数构造快很多。"""
+    arr = (ctypes.c_double * len(seq))()
+    arr[:] = seq
+    return arr
 
 
 def _i(seq):
@@ -71,5 +84,19 @@ def moving(xs, w):
     out = (ctypes.c_double * len(xs))()
     _LIB.p2_moving_avg(_d(xs), len(xs), w, out)
     return list(out)
+
+
+def moving_min(xs, w):
+    n = len(xs)
+    out = (ctypes.c_double * n)()
+    _LIB.p2_moving_min(_d_fast(xs), n, w, out)
+    return list(out[:n - w + 1]) if w and w <= n else []
+
+
+def moving_max(xs, w):
+    n = len(xs)
+    out = (ctypes.c_double * n)()
+    _LIB.p2_moving_max(_d_fast(xs), n, w, out)
+    return list(out[:n - w + 1]) if w and w <= n else []
 def corr(x, y): return _LIB.p2_corr(_d(x), _d(y), len(x))
 def entropy(xs): return _LIB.p2_entropy(_i(xs), len(xs))

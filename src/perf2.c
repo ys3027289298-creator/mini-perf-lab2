@@ -357,20 +357,50 @@ double p2_gini(const double *a, size_t n) {
     return g / ((double)n * s);
 }
 
+/* 滑动最大值：单调队列存下标，队列内对应值严格递减。
+ * 每个下标至多入队、出队一次，O(n)，与窗口大小无关；输出 n-w+1 个。 */
 void p2_moving_max(const double *a, size_t n, size_t w, double *out) {
-    for (size_t i = 0; i + w <= n; i++) {
-        double m = a[i];
-        for (size_t j = 1; j < w; j++) if (a[i + j] > m) m = a[i + j];
-        out[i] = m;
+    if (w == 0 || n == 0 || w > n) return;
+    size_t *dq = (size_t *)malloc(n * sizeof(size_t));
+    if (!dq) { /* 分配失败退回逐窗朴素实现，结果仍正确 */
+        for (size_t i = 0; i + w <= n; i++) {
+            double m = a[i];
+            for (size_t j = 1; j < w; j++) if (a[i + j] > m) m = a[i + j];
+            out[i] = m;
+        }
+        return;
     }
+    size_t head = 0, tail = 0; /* 有效队列区间 [head, tail) */
+    for (size_t i = 0; i < n; i++) {
+        while (head < tail && dq[head] + w <= i) head++; /* 队首已移出窗口 */
+        while (head < tail && a[dq[tail - 1]] <= a[i]) tail--; /* 弹出更小/相等的队尾 */
+        dq[tail++] = i;
+        if (i + 1 >= w) out[i - w + 1] = a[dq[head]];
+    }
+    free(dq);
 }
 
+/* 滑动最小值：单调队列存下标，队列内对应值严格递增，队首即当前窗口最小值。
+ * 旧实现每窗重扫 w 个元素，耗时 O(nw)，窗口越大越慢；这里 O(n)。 */
 void p2_moving_min(const double *a, size_t n, size_t w, double *out) {
-    for (size_t i = 0; i + w <= n; i++) {
-        double m = a[i];
-        for (size_t j = 1; j < w; j++) if (a[i + j] < m) m = a[i + j];
-        out[i] = m;
+    if (w == 0 || n == 0 || w > n) return;
+    size_t *dq = (size_t *)malloc(n * sizeof(size_t));
+    if (!dq) { /* 分配失败退回逐窗朴素实现，结果仍正确 */
+        for (size_t i = 0; i + w <= n; i++) {
+            double m = a[i];
+            for (size_t j = 1; j < w; j++) if (a[i + j] < m) m = a[i + j];
+            out[i] = m;
+        }
+        return;
     }
+    size_t head = 0, tail = 0; /* 有效队列区间 [head, tail) */
+    for (size_t i = 0; i < n; i++) {
+        while (head < tail && dq[head] + w <= i) head++; /* 队首已移出窗口 */
+        while (head < tail && a[dq[tail - 1]] >= a[i]) tail--; /* 弹出更大/相等的队尾 */
+        dq[tail++] = i;
+        if (i + 1 >= w) out[i - w + 1] = a[dq[head]];
+    }
+    free(dq);
 }
 
 void p2_moving_std(const double *a, size_t n, size_t w, double *out) {

@@ -9,7 +9,7 @@ endif
 CFLAGS := $(BASE) $(SAN)
 LDFLAGS := $(SAN)
 
-all: build/$(MODE)/libperf2.so build/$(MODE)/test_perf2
+all: build/$(MODE)/libperf2.so build/$(MODE)/test_perf2 build/$(MODE)/test_moving_min
 
 build/$(MODE):
 	mkdir -p build/$(MODE)
@@ -23,15 +23,22 @@ build/$(MODE)/libperf2.so: build/$(MODE)/perf2.o
 build/$(MODE)/test_perf2: tests/test_perf2.c build/$(MODE)/perf2.o | build/$(MODE)
 	$(CC) $(CFLAGS) $< build/$(MODE)/perf2.o $(LDFLAGS) -lm -o $@
 
+build/$(MODE)/test_moving_min: tests/test_moving_min.c build/$(MODE)/perf2.o | build/$(MODE)
+	$(CC) $(CFLAGS) $< build/$(MODE)/perf2.o $(LDFLAGS) -lm -o $@
+
 test: all
 	./build/$(MODE)/test_perf2
+	./build/$(MODE)/test_moving_min
 
 bench: all
 	python3 bench/bench.py
+
+bench-mm: all
+	python3 -I bench/bench_moving_min.py
 
 clean:
 	rm -rf build
 
 -include $(wildcard build/*/*.d)
 
-.PHONY: all test bench clean
+.PHONY: all test bench bench-mm clean

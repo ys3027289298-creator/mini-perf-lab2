@@ -26,6 +26,7 @@ def main():
         ("p90", lambda a: perf2.percentile(a, 0.9), (xs,)),
         ("prefix", perf2.prefix, (xs,)),
         ("moving", lambda a: perf2.moving(a, 32), (xs,)),
+        ("moving_min", lambda a: perf2.moving_min(a, 32), (xs,)),
         ("corr", perf2.corr, (xs, ys)),
         ("entropy", lambda a: perf2.entropy([int(v) for v in a]), ([float(int(v)) for v in [int(x) for x in xs]],)),
     ):
